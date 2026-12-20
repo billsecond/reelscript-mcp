@@ -50,6 +50,18 @@ Video gets the same treatment. Frames are captured at device-pixel resolution (d
 
 ## Install
 
+### Let Claude install it
+
+Paste this into Claude Code:
+
+```text
+Install ReelScript for me from https://github.com/billsecond/reelscript-mcp. Follow the steps in https://raw.githubusercontent.com/billsecond/reelscript-mcp/main/INSTALL.md from start to finish: install anything that's missing, build it, connect it to Claude, then record the short test video and show it to me. After that, ask me if I want to add my own voice.
+```
+
+Claude asks before it installs anything, depending on your permission settings. When it's done, start a new Claude session and ask for a video.
+
+### Install it yourself
+
 You need **Chrome or Edge**, plus **ffmpeg** (Windows: `winget install Gyan.FFmpeg`, macOS: `brew install ffmpeg`, Linux: `apt install ffmpeg`).
 
 You also need [Rust](https://rustup.rs) to build it (on Windows, with the Visual Studio C++ build tools).
@@ -62,13 +74,13 @@ That gives you `reelscript-mcp` on your PATH. From a downloaded copy, run `cargo
 
 > Windows note: when the project folder's path is very long, the MSVC linker can fail with `LNK1104`. Build with a short target folder, e.g. `$env:CARGO_TARGET_DIR="C:\t"; cargo build --release`.
 
-### Claude Code
+#### Claude Code
 
 ```powershell
-claude mcp add reelscript -- reelscript-mcp
+claude mcp add --scope user reelscript -- reelscript-mcp
 ```
 
-### Claude Desktop, Cursor, VS Code and other MCP clients
+#### Claude Desktop, Cursor, VS Code and other MCP clients
 
 ```json
 {
