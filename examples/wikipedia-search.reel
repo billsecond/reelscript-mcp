@@ -1,0 +1,22 @@
+# Demo-mode video of a live site, written from one inspect_page call.
+@mode demo
+@captions on
+@title Searching Wikipedia
+
+goto https://en.wikipedia.org/wiki/Main_Page
+# hide the seasonal donation banner, which would cover the page
+js document.head.appendChild(Object.assign(document.createElement("style"), { textContent: "#siteNotice, #centralNotice { display: none !important }" })) && 1
+say Here's how to find any article on Wikipedia in a few seconds.
+spotlight searchbox "Search Wikipedia"
+say& Start with the search box at the top of the page.
+sync
+spotlight off
+type searchbox "Search Wikipedia" "Rust programming language"
+say& Type what you're looking for, then press Enter.
+press Enter
+expect url Rust
+sync
+highlight heading "Rust (programming language)"
+say You land straight on the article.
+scroll down 700
+say Scroll to read, and that's all there is to it.

@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How to use ReelScript</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font:17px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f8fafc;color:#0f172a}
+  header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:14px;padding:12px 32px;background:rgba(255,255,255,.92);backdrop-filter:blur(6px);border-bottom:1px solid #e2e8f0}
+  header b{font-size:19px} header b span{color:#2563eb} header nav{margin-left:auto;display:flex;gap:18px;font-size:15px;color:#64748b}
+  main{max-width:1040px;margin:0 auto;padding:28px 32px 120px}
+  .hero{padding:46px 0 30px} .hero h1{font-size:44px;line-height:1.1;margin:0 0 12px;letter-spacing:-.5px} .hero p{font-size:21px;color:#475569;margin:0;max-width:760px}
+  section{display:grid;grid-template-columns:56px 1fr;gap:18px;margin:34px 0;padding:26px 28px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 4px 20px rgba(15,23,42,.04)}
+  .n{width:44px;height:44px;border-radius:12px;background:#eff6ff;color:#1d4ed8;font:800 20px system-ui;display:flex;align-items:center;justify-content:center}
+  h2{margin:4px 0 6px;font-size:24px} p.lead{margin:0 0 14px;color:#475569}
+  pre{margin:0;padding:16px 18px;border-radius:12px;background:#0b1120;color:#e2e8f0;font:14.5px/1.6 "Cascadia Code",Consolas,ui-monospace,monospace;overflow:auto;white-space:pre}
+  .k{color:#93c5fd}.s{color:#86efac}.c{color:#64748b}.a{color:#fca5a5}.ok{color:#4ade80}.bad{color:#f87171}.set{color:#c4b5fd}
+  .chat{display:flex;gap:12px;align-items:flex-start} .who{flex:none;width:34px;height:34px;border-radius:50%;background:#0f172a;color:#fff;font:700 14px system-ui;display:flex;align-items:center;justify-content:center}
+  .bubble{background:#f1f5f9;border-radius:14px;padding:12px 16px;font-size:18px}
+  .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:14px} .mode{border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px} .mode b{display:block;font-size:18px;margin-bottom:4px} .mode span{color:#64748b;font-size:15px}
+  .tag{display:inline-block;font:600 13px system-ui;padding:2px 9px;border-radius:999px;background:#ecfdf5;color:#047857;margin-left:8px;vertical-align:middle}
+</style>
+</head>
+<body>
+<header><b>Reel<span>Script</span></b><nav><span>Guide</span><span>Script reference</span><span>MIT licensed</span></nav></header>
+<main>
+  <div class="hero">
+    <h1>Narrated browser videos from a few lines of text</h1>
+    <p>Demos, training videos and test evidence, recorded by Claude in one tool call, with studio-grade audio.</p>
+  </div>
+
+  <section id="ask"><div class="n">1</div><div>
+    <h2>Ask Claude for a video</h2>
+    <p class="lead">Describe the video you want in plain language. No setup, no screen recorder.</p>
+    <div class="chat"><div class="who">You</div><div class="bubble" id="prompt">Make a one-minute training video showing how to search Wikipedia.</div></div>
+  </div></section>
+
+  <section id="inspect"><div class="n">2</div><div>
+    <h2>Claude looks at the page <span class="tag">inspect_page</span></h2>
+    <p class="lead">One line per element, ready to use as a target. Far cheaper than a screenshot.</p>
+<pre id="inspect-out"><span class="c">Wikipedia, the free encyclopedia</span>
+searchbox <span class="s">"Search Wikipedia"</span>
+button <span class="s">"Search"</span>
+link <span class="s">"Log in"</span> → /w/index.php?title=Special:UserLogin
+heading <span class="s">"Welcome to Wikipedia"</span></pre>
+  </div></section>
+
+  <section id="script"><div class="n">3</div><div>
+    <h2>Claude writes a short script</h2>
+    <p class="lead">One action per line. <b>say</b> narrates; <b>say&amp;</b> keeps acting while it speaks.</p>
+<pre id="script-code"><span class="set">@mode training</span>
+<span class="k">goto</span> https://en.wikipedia.org
+<span class="k">say</span> Here's how to find any article in seconds.
+<span class="k">spotlight</span> searchbox <span class="s">"Search Wikipedia"</span>
+<span class="k">say&amp;</span> Type what you're looking for, then press Enter.
+<span class="k">type</span> searchbox <span class="s">"Search Wikipedia"</span> <span class="s">"Rust programming language"</span>
+<span class="k">press</span> Enter
+<span class="k">expect</span> url Rust
+<span class="k">say</span> You land straight on the article.</pre>
+  </div></section>
+
+  <section id="check"><div class="n">4</div><div>
+    <h2>Claude dry-runs it <span class="tag">check_script</span></h2>
+    <p class="lead">Runs at full speed, records nothing, and takes seconds. Mistakes come back as one line with a suggestion.</p>
+<pre id="check-out"><span class="ok">✓ check: 15/15 steps ran ok, 1/1 expects passed (4.2s)</span>
+<span class="bad">✗ line 2 `click "Log in"`: no visible element matches "Log in". Nearby: button "Sign in"</span></pre>
+  </div></section>
+
+  <section id="record"><div class="n">5</div><div>
+    <h2>Claude records it <span class="tag">record_video</span></h2>
+    <p class="lead">Recording, narration, captions, chapters and loudness mastering all happen in one call.</p>
+<pre id="record-out"><span class="ok">✓ video: wikipedia-search.mp4</span>
+  1920×1080 30fps, 0:23.3, H.264/AAC 320k 48kHz, <span class="ok">-16.00 LUFS / -1.50 dBTP</span>
+  captions wikipedia-search.srt · steps 15/15 · expects 1/1 passed</pre>
+  </div></section>
+
+  <section id="iterate"><div class="n">6</div><div>
+    <h2>Change one line, re-render cheaply</h2>
+    <p class="lead">Edit the .reel file and call record_video with just its path. Unchanged narration comes from the cache.</p>
+<pre id="iterate-code"><span class="a">- say You land straight on the article.</span>
+<span class="ok">+ say You land straight on the article. Scroll down to keep reading.</span>
+
+record_video { <span class="s">"file"</span>: <span class="s">"wikipedia-search.reel"</span> }</pre>
+  </div></section>
+
+  <section id="modes"><div class="n">7</div><div>
+    <h2>Pick a mode</h2>
+    <p class="lead">One setting changes pacing, captions and on-screen feedback.</p>
+    <div class="modes">
+      <div class="mode" id="mode-demo"><b>@mode demo</b><span>Polished product walkthroughs with a smooth cursor and click sounds.</span></div>
+      <div class="mode" id="mode-training"><b>@mode training</b><span>Slower pace, burned-in captions and chapter titles.</span></div>
+      <div class="mode" id="mode-test"><b>@mode test</b><span>Fast runs with pass/fail banners. Fails CI when a check breaks.</span></div>
+    </div>
+  </div></section>
+
+  <section id="voices"><div class="n">8</div><div>
+    <h2>Use your own voice</h2>
+    <p class="lead">Choose any Piper voice file. It runs on your own computer, with no API key and no internet.</p>
+<pre id="voices-code"><span class="c"># ask Claude:</span>
+Use <span class="s">C:/voices/my-voice.onnx</span> for my videos.
+
+<span class="c"># or on the command line:</span>
+reelscript-mcp <span class="set">voice</span> <span class="s">C:/voices/my-voice.onnx</span></pre>
+  </div></section>
+</main>
+</body>
+</html>

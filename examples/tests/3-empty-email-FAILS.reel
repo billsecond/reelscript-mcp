@@ -1,0 +1,19 @@
+# Test 3: FAILS ON PURPOSE. The sample app really does let you in with no email, so this shows
+# what a caught bug looks like: a red banner in the video and exit code 1.
+@mode test
+@voice auto
+@captions on
+@onfail continue
+@timeout 2000
+@title Test 3: Empty email is rejected
+
+goto ../demo-app/index.html
+title Test 3: Empty email is rejected | Taskly regression suite
+say Test three. Signing in without an email should be refused.
+expect Email value ""
+say I'll leave the email empty, and click Sign in.
+click button "Sign in"
+expect button "Sign in" visible
+say This one failed. The app let me in as a guest, with no email at all. That's a real bug, and it needs fixing.
+highlight "Signed in as"
+shot bug

@@ -1,0 +1,21 @@
+# Test-evidence recording: fast, pass/fail toasts on screen, exits 1 on failure (CI friendly).
+@mode test
+@voice none
+@captions on
+
+goto demo-app/index.html
+chapter Login
+say Sign in with a valid email
+fill Email "qa@acme.example"
+fill Password "${TASKLY_PASSWORD}"
+click button "Sign in"
+expect url /tasks
+expect "Signed in as" text "qa@acme.example"
+
+chapter Create task
+fill "New task" "Regression check"
+select Priority "Low"
+click "Add task"
+expect text "Task added"
+expect "Regression check" visible
+shot after-add

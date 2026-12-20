@@ -1,0 +1,55 @@
+# ReelScript explaining itself. Render: reelscript-mcp render examples/how-to-use-reelscript.reel
+@mode training
+@title How to use ReelScript
+@pace 1
+
+goto guide/index.html
+title How to use ReelScript | Narrated browser videos in one tool call
+say This is ReelScript. It turns a few lines of text into a narrated video of any website.
+
+chapter Ask for a video
+highlight #prompt 4s
+say Start by asking Claude for the video you want, in plain language.
+
+chapter Inspect the page
+scroll #inspect
+spotlight #inspect-out
+say Claude first calls inspect page. It gets back one short line for each button, link and text box, which is much cheaper than a screenshot.
+spotlight off
+
+chapter Write the script
+scroll #script
+note #script-code "One action per line"
+say Next, Claude writes a script. Each line is one action. Say adds narration, and say with an ampersand keeps acting while it speaks.
+note off
+
+chapter Check, then record
+scroll #check
+highlight #check-out 5s
+say Check script runs the whole thing at full speed in a few seconds. If a target is wrong, it says so in one line and suggests the closest match.
+scroll #record
+spotlight #record-out
+say Then record video does everything in a single call. It records, narrates, captions and masters the audio to broadcast loudness.
+spotlight off
+
+chapter Iterate cheaply
+scroll #iterate
+highlight #iterate-code 5s
+say To change something, Claude edits one line and re-renders using just the file name. Narration that didn't change comes from the cache.
+
+chapter Modes and voices
+scroll #modes
+highlight #mode-demo 2s
+say& Demo mode is for polished walkthroughs.
+sync
+highlight #mode-training 2s
+say& Training mode adds captions and chapters.
+sync
+highlight #mode-test 2s
+say Test mode runs fast and shows pass or fail on screen.
+scroll #voices
+spotlight #voices-code
+say You can change the voice too, even to your own. Just tell Claude which voice file to use.
+spotlight off
+title You're ready | Just ask Claude for a video
+say That's it. Just ask Claude for a video.

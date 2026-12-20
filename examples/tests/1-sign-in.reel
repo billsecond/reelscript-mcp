@@ -1,0 +1,23 @@
+# Test 1: a user can sign in.
+@mode test
+@voice auto
+@captions on
+@title Test 1: Sign in
+
+goto ../demo-app/index.html
+title Test 1: Sign in | Taskly regression suite
+say Test one. A user can sign in with their email address.
+chapter Sign in form
+say& First, the form should be ready to use.
+expect Email visible
+expect button "Sign in" enabled
+sync
+fill Email "qa@acme.example"
+fill Password "${TASKLY_PASSWORD}"
+say Now I'll sign in.
+click button "Sign in"
+chapter Result
+expect url /tasks
+expect "Signed in as" text "qa@acme.example"
+expect button "Sign in" hidden
+say The task list opened, and it shows the right account. Test one passed.

@@ -1,0 +1,23 @@
+/target
+/bin/
+*.work/
+
+# recordings and narration
+examples/out/
+*.mp4
+*.webm
+*.mkv
+*.wav
+*.mp3
+*.flac
+*.srt
+*.vtt
+
+# voices, keys and personal settings never belong in the repository
+*.onnx
+*.onnx.json
+*.pth
+*.voicepack.zip
+key*.txt
+.env
+.reelscript/

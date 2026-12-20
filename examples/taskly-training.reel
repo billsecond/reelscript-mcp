@@ -1,0 +1,36 @@
+# Training video for the sample app. Render with:  reelscript-mcp render examples/taskly-training.reel
+@mode training
+@title Getting started with Taskly
+@voice auto
+
+goto demo-app/index.html
+title Getting started with Taskly | A two-minute tour
+say Welcome to Taskly. In this short video you'll sign in and create your first task.
+
+chapter Sign in
+say& First, enter your work email.
+type Email "maria@acme.example"
+fill Password "${TASKLY_PASSWORD}"
+sync
+spotlight button "Sign in"
+say Then click Sign in.
+spotlight off
+click button "Sign in"
+expect url /tasks
+
+chapter Add a task
+say& This is your task list. Type a new task in the box at the top.
+type "New task" "Prepare launch checklist"
+select Priority "High"
+note "Add task" "Pick a priority, then add it."
+say Choose a priority, then click Add task.
+note off
+click "Add task"
+expect text "Task added"
+
+chapter Complete a task
+highlight "Review Q3 roadmap"
+say& When you finish something, tick its checkbox.
+check #t1
+expect #t1 checked
+say That's it. You're ready to use Taskly.

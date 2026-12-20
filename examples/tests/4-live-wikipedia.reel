@@ -1,0 +1,17 @@
+# Test 4: the same kind of test against a live website.
+@mode test
+@voice auto
+@captions on
+@title Test 4: Search on a live site
+
+goto https://en.wikipedia.org/wiki/Main_Page
+title Test 4: Search on a live site | Wikipedia
+say Test four. This one runs against a real website.
+say& I'll search for speech synthesis.
+fill searchbox "Search Wikipedia" "Speech synthesis"
+press Enter
+sync
+expect url Speech_synthesis
+expect title "Speech synthesis"
+expect css=h1 text "Speech synthesis"
+say The right article opened. That's fitting, because this voice is synthetic too. Test four passed.

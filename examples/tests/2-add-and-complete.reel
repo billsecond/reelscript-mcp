@@ -1,0 +1,33 @@
+# Test 2: a task can be added with a priority, then completed and reopened.
+@mode test
+@voice auto
+@captions on
+@title Test 2: Add and complete a task
+
+goto ../demo-app/index.html
+title Test 2: Add and complete a task | Taskly regression suite
+say Test two. A task can be added, completed, and reopened.
+fill Email "qa@acme.example"
+fill Password "${TASKLY_PASSWORD}"
+click button "Sign in"
+chapter Add a task
+say& I'll add a high priority task.
+fill "New task" "Check the phone menu"
+select Priority "High"
+sync
+click "Add task"
+expect text "Task added"
+expect "Check the phone menu" visible
+expect css=#list li:last-child .badge text "High"
+expect "New task" value ""
+say It's in the list, with the right priority, and the box is empty again.
+chapter Complete and reopen
+check #t1
+expect #t1 checked
+expect css=#list li.done text "Review Q3 roadmap"
+say Ticking a task marks it as done.
+uncheck #t1
+expect #t1 unchecked
+expect css=#list li.done hidden
+say Clear the checkbox, and the task is open again. Test two has passed.
+shot final

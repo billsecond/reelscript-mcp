@@ -1,0 +1,29 @@
+[package]
+name = "reelscript-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server that turns a few lines of text into narrated, broadcast-loudness browser videos (demos, training, test evidence)."
+license = "MIT"
+repository = "https://github.com/billsecond/reelscript-mcp"
+readme = "README.md"
+keywords = ["mcp", "screen-recording", "demo-video", "text-to-speech", "chromium"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22"
+chromiumoxide = "0.9.1"
+dirs = "7.0.0"
+futures = "0.3.34"
+hex = "0.4.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["full"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
