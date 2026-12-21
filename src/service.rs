@@ -31,6 +31,12 @@ fn parse(text: &str) -> Result<Access> {
         .min()
         .map(|i| &text[i..i + end(&text[i..])])
         .context("no web address (http://… or https://…) found")?;
+    // A pasted `https://https://host` would otherwise look like a service that isn't running.
+    if let Some((first, rest)) = url.split_once("://")
+        && let Some((second, _)) = rest.split_once(':').filter(|(s, _)| matches!(s.to_ascii_lowercase().as_str(), "http" | "https"))
+    {
+        bail!("the web address in the key file has a typo: it starts with {first}://{second}:// (one too many); remove one");
+    }
     let u = reqwest::Url::parse(url).context("the web address is not valid")?;
     if u.scheme() == "http" && !is_local(&u) {
         bail!("the address uses http, which would send the key unprotected to {}; use https", u.host_str().unwrap_or("?"));
@@ -154,5 +160,7 @@ mod tests {
         assert!(err("Key: sk-test-1234567890").contains("no web address"));
         assert!(err("http://localhost:1/v1").contains("no key"));
         assert!(err("Key: sk-test-1234567890 http://voice.example.com/v1").contains("https"));
+        assert!(err("Key: sk-test-1234567890 https://https://localhost:8000/v1").contains("typo: it starts with https://https://"));
+        assert!(parse("Key: sk-test-1234567890 http://localhost:8000/v1").is_ok()); // a port is not a second scheme
     }
 }

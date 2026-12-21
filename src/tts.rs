@@ -3,7 +3,7 @@
 //! so re-rendering a script costs no API calls.
 
 use crate::config::{self, Config, Service};
-use crate::{media, service};
+use crate::{kokoro, media, service};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("reelscript-cache"))
 }
 
-const PROVIDERS: [&str; 7] = ["openai", "elevenlabs", "piper", "service", "system", "command", "none"];
+const PROVIDERS: [&str; 8] = ["kokoro", "openai", "elevenlabs", "piper", "service", "system", "command", "none"];
 
 /// Resolve `auto` / `provider[:voice]` / a voice file into a concrete provider + voice.
 pub fn resolve(spec: &str, speed: f64, style: Option<String>) -> Result<Voice> {
@@ -47,6 +47,8 @@ fn resolve_with(spec: &str, speed: f64, style: Option<String>, cfg: &Config) -> 
             let set = |k: &str| std::env::var(k).is_ok();
             if set("REELSCRIPT_PIPER_VOICE") {
                 "piper"
+            } else if kokoro::find().is_some() {
+                "kokoro" // free, offline and natural: the default once installed
             } else if set("ELEVENLABS_API_KEY") {
                 "elevenlabs"
             } else if set("OPENAI_API_KEY") {
@@ -67,6 +69,10 @@ fn resolve_with(spec: &str, speed: f64, style: Option<String>, cfg: &Config) -> 
         // bare `service`: the voice chosen before, else the one the key file mentions
         let access = service::saved(cfg.service.as_ref())?;
         cfg.voice.as_deref().and_then(|c| c.strip_prefix("service:")).map(String::from).or(access.voice).unwrap_or_default()
+    } else if provider == "kokoro" {
+        // bare `kokoro`: the Kokoro voice chosen before, else af_heart
+        let want = if v.is_empty() { cfg.voice.as_deref().and_then(|c| c.strip_prefix("kokoro:")).unwrap_or(kokoro::DEFAULT) } else { &v };
+        kokoro::voice(want).with_context(|| format!("Kokoro has no voice '{want}'. Voices: {}", kokoro::VOICES.join(", ")))?.to_string()
     } else if !v.is_empty() {
         v
     } else {
@@ -174,6 +180,8 @@ fn choose(want: &str, cfg: &Config) -> Result<Voice> {
     let named = want.split(':').next().is_some_and(|p| PROVIDERS.contains(&p.to_lowercase().as_str()));
     let mut v = if named {
         resolve_with(want, 1.0, None, cfg)?
+    } else if let Some(k) = kokoro::voice(want) {
+        Voice { provider: "kokoro".into(), voice: k.into(), speed: 1.0, style: None } // `af_heart`, `heart`, `michael`
     } else {
         let model = if Path::new(want).is_dir() { piper_model("", &[PathBuf::from(want)])? } else { piper_model(want, &piper_places(cfg))? };
         Voice { provider: "piper".into(), voice: model.to_string_lossy().into_owned(), speed: 1.0, style: None }
@@ -303,6 +311,12 @@ async fn synth_with(text: &str, v: &Voice, cfg: &Config) -> Result<Clip> {
                 std::fs::write(&tmp, wav)?;
                 vec!["-i".into(), tmp.to_string_lossy().into()]
             }
+            "kokoro" => {
+                let wav = tmp.with_extension("kokoro.wav");
+                kokoro::speak(text, &v.voice, v.speed, &wav).await?;
+                std::fs::rename(&wav, &tmp)?;
+                vec!["-i".into(), tmp.to_string_lossy().into()]
+            }
             "system" => system(text, v, &tmp).await?,
             "command" => command(text, v, &tmp).await?,
             _ => bail!("voice provider 'none' cannot speak"),
@@ -337,6 +351,7 @@ fn model_for(v: &Voice) -> String {
     match v.provider.as_str() {
         "openai" => std::env::var("REELSCRIPT_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".into()),
         "elevenlabs" => std::env::var("REELSCRIPT_ELEVENLABS_MODEL").unwrap_or_else(|_| "eleven_multilingual_v2".into()),
+        "kokoro" => kokoro::version(),
         // retraining a voice under the same name must not serve stale audio
         "piper" => std::fs::metadata(&v.voice)
             .map(|m| {
@@ -511,6 +526,10 @@ pub async fn list_voices() -> String {
         Ok(v) => format!("auto → {} ({how})", v.label()),
         Err(e) => format!("auto → error: {e}"),
     });
+    lines.push(match kokoro::find() {
+        Some(_) => format!("kokoro: ready, free and offline (default {}; voices: {})", kokoro::DEFAULT, kokoro::VOICES.join(" ")),
+        None => "kokoro: not installed; run `reelscript-mcp install-kokoro` (one-time 370 MB download), then af_heart is the default".into(),
+    });
     let files: Vec<String> = known_models(&piper_places(&cfg)).iter().filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect();
     lines.push(match files.is_empty() {
         true => "piper: no voice files yet; set_voice with the path of an .onnx file".into(),
@@ -627,6 +646,14 @@ mod tests {
         assert_eq!(label("openai:nova", &c), "openai:nova");
         assert_eq!(pick("openai:nova", &c).label(), "openai:nova");
         assert!(choose("me.voicepack.zip", &c).unwrap_err().to_string().contains(".onnx"));
+        // Kokoro voices by full or short name, and bare `kokoro` keeps the Kokoro voice chosen before
+        assert_eq!(pick("heart", &c).label(), "kokoro:af_heart");
+        assert_eq!(label("kokoro", &c), "kokoro:af_heart");
+        c.voice = Some("kokoro:am_michael".into());
+        assert_eq!(label("auto", &c), "kokoro:am_michael");
+        assert_eq!(label("kokoro", &c), "kokoro:am_michael");
+        assert_eq!(label("kokoro:bella", &c), "kokoro:af_bella");
+        assert!(resolve_with("kokoro:nobody", 1.0, None, &c).unwrap_err().to_string().contains("af_heart"));
         let _ = std::fs::remove_dir_all(d);
     }
 

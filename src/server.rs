@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const RECORD_DOC: &str = r#"Record a narrated browser video (demo, training, or test evidence) from a short line script in ONE call. Returns only file paths and a one-line quality report; no screenshots. Narration is cached, so re-rendering an edited script is cheap. Pass `script` text, or `file` (a .reel path) to re-render without resending it.
-Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME
+Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|kokoro[:af_heart]|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME
 Steps, one per line (# starts a comment):
  goto URL · say TEXT (speak, then continue) · say& TEXT (keep running steps while speaking) · sync · play AUDIOFILE [caption]
  click T · dblclick T · hover T · type T "text" · fill T "text" · press Enter|Tab|Control+A · select T "Option" · check T · uncheck T · upload T FILE
@@ -38,7 +38,7 @@ pub struct RecordArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct VoiceArgs {
-    /// A Piper .onnx file or its folder, a speech service's key file (.txt holding its URL and key; pass the path, don't read it), the name of a listed voice, provider[:voice] (openai:nova), or auto
+    /// A Piper .onnx file or its folder, a speech service's key file (.txt holding its URL and key; pass the path, don't read it), the name of a listed voice, provider[:voice] (kokoro:af_heart, openai:nova), or auto
     pub voice: String,
 }
 

@@ -5,10 +5,12 @@
 //!   reelscript-mcp inspect URL          list targets on a page
 //!   reelscript-mcp voices               list narration voices
 //!   reelscript-mcp voice [FILE|NAME]    show or change the voice that narrates (FILE: .onnx, or a service's key .txt)
+//!   reelscript-mcp install-kokoro       download the free Kokoro voices (af_heart becomes the default)
 
 mod audio;
 mod browser;
 mod config;
+mod kokoro;
 mod media;
 mod recorder;
 mod runner;
@@ -76,10 +78,15 @@ async fn main() -> Result<()> {
             println!("{msg}");
             Ok(())
         }
+        Some("install-kokoro") => {
+            println!("{}", kokoro::install(&|m: &str| eprintln!("· {m}")).await?);
+            println!("  narrator now: {}", tts::resolve("auto", 1.0, None)?.label());
+            Ok(())
+        }
         Some("--version") | Some("-V") => {
             println!("reelscript-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command '{other}'. Commands: (none)=MCP server, render, check, inspect, voices, voice"),
+        Some(other) => bail!("unknown command '{other}'. Commands: (none)=MCP server, render, check, inspect, voices, voice, install-kokoro"),
     }
 }
