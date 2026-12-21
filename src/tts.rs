@@ -16,6 +16,8 @@ pub struct Voice {
     pub voice: String,
     pub speed: f64,
     pub style: Option<String>,
+    /// A model chosen on purpose (`@model`, or saved for the speech service); None = the provider's usual one
+    pub model: Option<String>,
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -82,7 +84,8 @@ fn resolve_with(spec: &str, speed: f64, style: Option<String>, cfg: &Config) -> 
             _ => String::new(),
         }
     };
-    Ok(Voice { provider, voice, speed, style })
+    let model = if provider == "service" { cfg.service.as_ref().and_then(|s| s.model.clone()) } else { None };
+    Ok(Voice { provider, voice, speed, style, model })
 }
 
 /// Accept what people paste: a quoted path, the .onnx.json half of the pair, or a bare file path.
@@ -107,9 +110,12 @@ fn piper_places(cfg: &Config) -> Vec<PathBuf> {
 
 /// Make `spec` the narrator for every script that doesn't name its own voice. The voice must speak a
 /// test line first, so a broken file never replaces a working one. `auto` goes back to automatic.
-pub async fn set_voice(spec: &str, piper: Option<&str>) -> Result<String> {
+pub async fn set_voice(spec: &str, piper: Option<&str>, model: Option<&str>) -> Result<String> {
     let mut cfg = Config::load()?;
-    let before = resolve_with("auto", 1.0, None, &cfg).map(|v| v.label()).unwrap_or_else(|_| "none".into());
+    let before = resolve_with("auto", 1.0, None, &cfg).map(|v| v.label_with_model()).unwrap_or_else(|_| "none".into());
+    // only a model: keep the voice, change the speech service's model
+    let spec = if spec.trim().is_empty() && model.is_some() { cfg.voice.clone().unwrap_or_else(|| "service".into()) } else { spec.to_string() };
+    let spec = spec.as_str();
     if let Some(p) = piper.map(String::from).or_else(|| std::env::var("REELSCRIPT_PIPER").ok()) {
         cfg.piper = Some(std::path::absolute(&p).ok().filter(|a| a.is_file()).map_or(p, |a| a.to_string_lossy().into_owned()));
     }
@@ -122,7 +128,7 @@ pub async fn set_voice(spec: &str, piper: Option<&str>) -> Result<String> {
             Some((names, default)) => access.voice.filter(|v| names.contains(v)).or(default).or_else(|| names.first().cloned()),
             None => access.voice,
         };
-        cfg.service = Some(Service { file, chosen: 0 });
+        cfg.service = Some(Service { file, chosen: 0, model: None });
         cfg.voice = None;
         want = voice.map_or("service".into(), |v| format!("service:{v}"));
     } else if let Some(s) = &cfg.service
@@ -139,7 +145,21 @@ pub async fn set_voice(spec: &str, piper: Option<&str>) -> Result<String> {
         cfg.save()?;
         return Ok(format!("✓ voice: automatic → {now} (was {before})"));
     }
-    let v = choose(&want, &cfg)?;
+    let mut v = choose(&want, &cfg)?;
+    if let Some(m) = model {
+        let Some(s) = cfg.service.as_mut().filter(|_| v.provider == "service") else {
+            bail!("a model can be saved for the speech service only; for {} write @model {m} in the script", v.provider);
+        };
+        s.model = if matches!(m.to_lowercase().as_str(), "" | "default" | "auto") { None } else { Some(m.to_string()) };
+        if let Some(m) = &s.model
+            && let Ok(Some(c)) = service::read(&s.file)?.catalog().await
+            && !c.models.is_empty()
+            && !c.models.contains(m)
+        {
+            bail!("the voice service has no model '{m}'. It has: {}", c.models.join(", "));
+        }
+        v.model = s.model.clone();
+    }
     if v.provider == "service"
         && let Some(s) = &mut cfg.service
     {
@@ -160,7 +180,7 @@ pub async fn set_voice(spec: &str, piper: Option<&str>) -> Result<String> {
     }
     cfg.save()?;
     std::fs::copy(&clip.path, &sample)?;
-    Ok(format!("✓ voice: {} (was {before})\n  sample {} ({:.1}s)", v.label(), sample.display(), clip.seconds))
+    Ok(format!("✓ voice: {} (was {before})\n  sample {} ({:.1}s)", v.label_with_model(), sample.display(), clip.seconds))
 }
 
 fn is_key_file(want: &str) -> bool {
@@ -181,10 +201,10 @@ fn choose(want: &str, cfg: &Config) -> Result<Voice> {
     let mut v = if named {
         resolve_with(want, 1.0, None, cfg)?
     } else if let Some(k) = kokoro::voice(want) {
-        Voice { provider: "kokoro".into(), voice: k.into(), speed: 1.0, style: None } // `af_heart`, `heart`, `michael`
+        Voice { provider: "kokoro".into(), voice: k.into(), speed: 1.0, style: None, model: None } // `af_heart`, `heart`, `michael`
     } else {
         let model = if Path::new(want).is_dir() { piper_model("", &[PathBuf::from(want)])? } else { piper_model(want, &piper_places(cfg))? };
-        Voice { provider: "piper".into(), voice: model.to_string_lossy().into_owned(), speed: 1.0, style: None }
+        Voice { provider: "piper".into(), voice: model.to_string_lossy().into_owned(), speed: 1.0, style: None, model: None }
     };
     if v.provider == "piper" {
         v.voice = std::path::absolute(&v.voice)?.to_string_lossy().into_owned();
@@ -210,6 +230,19 @@ impl Voice {
             _ => self.voice.clone(),
         };
         if name.is_empty() { self.provider.clone() } else { format!("{}:{name}", self.provider) }
+    }
+
+    /// The label plus the model when there is a choice of models: `service:calm (fast-gpu)`.
+    pub fn label_with_model(&self) -> String {
+        let model = match self.provider.as_str() {
+            "service" => self.model.clone().or_else(|| Config::load().ok().and_then(|c| service::saved(c.service.as_ref()).ok()).and_then(|a| a.model)),
+            "openai" | "elevenlabs" => Some(model_for(self)),
+            _ => None,
+        };
+        match model {
+            Some(m) => format!("{} ({m})", self.label()),
+            None => self.label(),
+        }
     }
 }
 
@@ -294,7 +327,8 @@ async fn synth_with(text: &str, v: &Voice, cfg: &Config) -> Result<Clip> {
     let dir = cache_dir().join("tts");
     std::fs::create_dir_all(&dir)?;
     let model = match (v.provider.as_str(), &cfg.service) {
-        ("service", Some(s)) => format!("{}@{}", s.file.display(), s.chosen),
+        // a chosen model makes different audio; without one, keys stay as before so old clips are reused
+        ("service", Some(s)) => format!("{}@{}{}", s.file.display(), s.chosen, v.model.as_deref().map(|m| format!("|{m}")).unwrap_or_default()),
         _ => model_for(v),
     };
     let key = format!("v3|{}|{}|{}|{}|{:?}|{}", v.provider, v.voice, model, v.speed, v.style, text);
@@ -307,7 +341,7 @@ async fn synth_with(text: &str, v: &Voice, cfg: &Config) -> Result<Clip> {
             "elevenlabs" => elevenlabs(text, v, &model, &tmp).await?,
             "piper" => piper(text, v, cfg, &tmp).await?,
             "service" => {
-                let wav = service::saved(cfg.service.as_ref())?.speak(text, &v.voice, v.speed, v.style.as_deref()).await?;
+                let wav = service::saved(cfg.service.as_ref())?.speak(text, &v.voice, v.model.as_deref(), v.speed, v.style.as_deref()).await?;
                 std::fs::write(&tmp, wav)?;
                 vec!["-i".into(), tmp.to_string_lossy().into()]
             }
@@ -349,8 +383,8 @@ fn wav_seconds(p: &Path) -> Result<f64> {
 
 fn model_for(v: &Voice) -> String {
     match v.provider.as_str() {
-        "openai" => std::env::var("REELSCRIPT_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".into()),
-        "elevenlabs" => std::env::var("REELSCRIPT_ELEVENLABS_MODEL").unwrap_or_else(|_| "eleven_multilingual_v2".into()),
+        "openai" => v.model.clone().or_else(|| std::env::var("REELSCRIPT_OPENAI_MODEL").ok()).unwrap_or_else(|| "gpt-4o-mini-tts".into()),
+        "elevenlabs" => v.model.clone().or_else(|| std::env::var("REELSCRIPT_ELEVENLABS_MODEL").ok()).unwrap_or_else(|| "eleven_multilingual_v2".into()),
         "kokoro" => kokoro::version(),
         // retraining a voice under the same name must not serve stale audio
         "piper" => std::fs::metadata(&v.voice)
@@ -538,8 +572,12 @@ pub async fn list_voices() -> String {
     lines.push(match &cfg.service {
         None => "service: set_voice with a speech service's key file (.txt holding its URL and key)".into(),
         Some(s) => match service::saved(Some(s)) {
-            Ok(a) => match a.voices().await {
-                Ok(Some((names, _))) => format!("service: ready at {} ({})", a.base, names.join(", ")),
+            Ok(a) => match a.catalog().await {
+                Ok(Some(c)) => {
+                    let using = s.model.clone().or(a.model.clone()).map(|m| format!("; model {m}")).unwrap_or_default();
+                    let models = if c.models.is_empty() { String::new() } else { format!("; models: {} (change with `voice --model NAME`)", c.models.join(", ")) };
+                    format!("service: ready at {} (voices: {}{using}{models})", a.base, c.voices.join(", "))
+                }
                 Ok(None) => format!("service: ready at {}", a.base),
                 Err(e) => format!("service: {e}"),
             },
@@ -659,7 +697,7 @@ mod tests {
 
     #[test]
     fn label_is_short() {
-        let v = |p: &str, n: &str| Voice { provider: p.into(), voice: n.into(), speed: 1.0, style: None }.label();
+        let v = |p: &str, n: &str| Voice { provider: p.into(), voice: n.into(), speed: 1.0, style: None, model: None }.label();
         assert_eq!(v("piper", "voices/en_US-am-medium.onnx"), "piper:en_US-am-medium");
         assert_eq!(v("openai", "coral"), "openai:coral");
         assert_eq!(v("system", ""), "system");

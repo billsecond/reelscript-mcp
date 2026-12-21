@@ -98,10 +98,10 @@ claude mcp add --scope user reelscript -- reelscript-mcp
 | Tool | What it does |
 |---|---|
 | `record_video {script \| file, out?, voice?}` | Records, narrates, mixes and encodes the video. Returns paths, duration, loudness and pass/fail. |
-| `check_script {script \| file}` | Dry run with no recording or TTS. Catches bad targets and failed `expect`s in seconds. |
+| `check_script {script \| file, live?}` | Dry run with no recording or TTS. Catches bad targets and failed `expect`s in seconds. `live: true` really waits (`wait 2s`, slow loads, full timeouts), for pages that load in stages. |
 | `inspect_page {url, max?, profile?}` | Lists interactive elements as ready-to-use targets. |
 | `list_voices` | Shows the available narration providers and voices. |
-| `set_voice {voice}` | Changes the default narrator. See [Changing the voice](#changing-the-voice). |
+| `set_voice {voice, model?}` | Changes the default narrator, or the speech service's model. See [Changing the voice](#changing-the-voice). |
 | `save_login {url, profile}` | Opens a visible browser so **you** can sign in. The session is saved for `@profile NAME`. |
 
 ## Changing the voice
@@ -139,7 +139,10 @@ URL: http://localhost:8000/v1
 ```powershell
 reelscript-mcp voice C:\keys\voice.txt     # connect, and use it
 reelscript-mcp voice excited               # one of the service's other voices
+reelscript-mcp voice --model fast-gpu      # one of its models (`voices` lists them)
 ```
+
+A script can pick a model for one video with `@model NAME`. The report names the model in use, e.g. `voice service:calm (fast-gpu)`.
 
 ReelScript saves only the path of that file. The key is read when it's needed, sent only to that address, and never printed or logged. Plain `http` is accepted only for this computer. If the service isn't running, the recording stops with a message instead of switching to another voice. If you improve the voice on the service, choose it again so cached narration is remade.
 
@@ -155,6 +158,8 @@ A script that names its own `@voice openai:…` keeps it. `@voice auto` follows 
 | `@voice` | `auto` | `kokoro[:af_heart]`, `openai[:coral]`, `elevenlabs[:id or name]`, `piper[:name or file.onnx]`, `service[:name]`, `system[:name]`, `command`, `none` (captions only). `auto` uses the voice chosen with `set_voice`, then `REELSCRIPT_PIPER_VOICE`, then Kokoro's `af_heart` if it is installed, then ElevenLabs, then OpenAI, then a command, then the system voice. |
 | `@style` | | Tone direction for OpenAI voices, e.g. `Warm, upbeat product trainer`, or a mood for a voice service. |
 | `@speed` | `1` | Speaking rate. |
+| | | Written after the first step, `@speed` and `@style` change only the lines below them. `@speed default` and `@style default` go back to the script's setting; `@style off` removes it. |
+| `@model NAME` | | The voice's model: a speech service's or OpenAI's/ElevenLabs'. |
 | `@viewport` / `@scale` | `1280x720` / `1.5` | Output = viewport × scale. |
 | `@captions` | off (on in training) | Burned-in captions. `.srt` and `.vtt` sidecars are always written. |
 | `@music FILE [-22]` | | Background bed in dB, auto-ducked. |
@@ -162,7 +167,10 @@ A script that names its own `@voice openai:…` keeps it. `@voice auto` follows 
 | `@format` | `mp4` | `webm` (VP9 + Opus) or `mkv` (H.264 + FLAC lossless). |
 | `@master on` | | Also writes a 24-bit WAV master. |
 | `@profile NAME` | | Reuses a signed-in browser profile (see `save_login`). |
-| `@dark on`, `@headed on`, `@pace 1`, `@typing 55`, `@fps 30`, `@crf 16` | | Look and timing. |
+| `@init FILE` | | JavaScript run in every page before the page's own scripts, e.g. to swap real names and photos for sample ones before anything is drawn. Repeatable; `REELSCRIPT_INIT_SCRIPT` adds one for every script. |
+| `@deny REGEX` | | Privacy guard. If text matching it (case ignored) is ever on screen, the render stops and **no video is kept**. Repeatable. |
+| `@dark on` | off | Pages see a dark colour-scheme preference. Otherwise they always see light, whatever the computer is set to, so a script looks the same everywhere. |
+| `@headed on`, `@pace 1`, `@typing 55`, `@fps 30`, `@crf 16` | | Look and timing. |
 | `@onfail stop` | `stop` | `continue` keeps going after a failed step. |
 | `@title`, `@out` | | Video title metadata and output name. |
 
@@ -173,32 +181,44 @@ goto URL                     say TEXT          say& TEXT (keep acting while spea
 play voiceover.wav [caption] click T           dblclick T     hover T
 type T "text"  (visible typing)                fill T "text"  (instant)                 press Enter | Control+A
 select T "Option"            check T           uncheck T      upload T file.pdf
-scroll down 600 | up | top | bottom | T        wait 1.5s | T | hidden T | url /path | idle
-title Heading | Subtitle     chapter NAME      note T "callout"   note off
+scroll down 600 | up | right | left | top | bottom | T        wait 1.5s | T | hidden T | url /path | idle
+title [3s] Heading | Subtitle  chapter NAME     note T "callout"   note off
 highlight T [2s]             spotlight T       spotlight off
+zoom T [1.6x]                pan T             zoom off
 expect T [visible|hidden|checked|unchecked|enabled|disabled]
 expect T text "x"            expect T value "x"            expect url /x    expect text "x"   expect title "x"
-shot NAME                    js EXPRESSION
+shot NAME                    js CODE
 ```
 
-`js` lines directly after the first `goto` run before recording starts, so you can hide a cookie or donation banner without it flashing on screen.
+`js` runs like the browser console: top-level `await` works, and a thrown error fails the step (and stops the render), which makes a handy custom check. `js` lines directly after the first `goto` run before recording starts, so you can hide a cookie or donation banner without it flashing on screen.
 
-**Targets (T)** can be visible text or a label (`"Sign in"`, `Email`), a role plus a name (`button "Save"`, `link "Docs"`, `checkbox "Remember me"`), or a selector (`#id`, `.class`, `[data-testid=save]`, `//xpath`). Add `nth=2` for the second match. Open shadow DOM is searched automatically.
+**Timing actions to words.** In `say&`, mark words with braces: `say& Click {Closed} to see finished tasks`. The next action after the line waits so that it lands as the narrator says *Closed*; a second `{word}` times the action after that. The time comes from the word's place in the sentence, which is close enough for most voices.
+
+**The camera.** Pages that change only when clicked look like a slideshow. `zoom T` moves in on an element (it is kept whole in the picture), then pushes in very slowly while the narrator talks; `pan T` moves to another element at the same zoom; `zoom off` goes back. Dialogs and popovers zoom along with the page.
+
+`title 3s Heading | Subtitle` hides the card after 3 seconds; without a time it stays until the first action, so a spoken intro plays over the card.
+
+Captions, the cursor and the click rings sit above everything the page draws, its own dialogs and popovers included.
+
+**Targets (T)** can be visible text or a label (`"Sign in"`, `Email`), a role plus a name (`button "Save"`, `link "Docs"`, `checkbox "Remember me"`), or a selector (`#id`, `.class`, `tr.dg-row`, `tbody tr`, `[data-testid=save]`, `//xpath`). Names made only of HTML tags are tried as CSS first, then as text, and `css=…` forces CSS. Add `nth=2` for the second match. Open shadow DOM is searched automatically.
 
 `text` checks look for part of the text, ignoring case. `value` checks compare the whole field, and `""` means it must be empty.
 
-`${ENV_NAME}` expands inside values, so passwords and keys stay out of scripts and out of the agent's transcript.
+`${ENV_NAME}` expands inside values, so passwords and keys stay out of scripts and out of the agent's transcript. In `js` and `goto` lines only upper-case names that are set are replaced, so a JavaScript template string such as `${count}` is left alone.
 
 ## Command line (CI)
 
 ```powershell
 reelscript-mcp render examples/taskly-training.reel --out out/training.mp4
 reelscript-mcp check  examples/taskly-test.reel
+reelscript-mcp check  examples/tests/5-stage-camera-and-popover.reel --live
 reelscript-mcp inspect https://example.com
 reelscript-mcp voices
 ```
 
 `render` and `check` exit with code 1 if any step or `expect` fails, so a test-mode script doubles as a CI check that leaves a video behind.
+
+Stopping a render (Ctrl+C, closing the terminal, or ending the process) also closes its browser and anything else it started; temporary browser profiles left behind are deleted on the next run. Don't end `reelscript-mcp.exe` by name while Claude is open: that is also Claude's own ReelScript server. If you do, reconnect it with `/mcp`.
 
 ## Examples
 
@@ -210,7 +230,7 @@ reelscript-mcp render examples/taskly-training.reel --out training.mp4
 reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 ```
 
-`examples/tests/3-empty-email-FAILS.reel` fails on purpose, to show what a caught bug looks like.
+`examples/tests/3-empty-email-FAILS.reel` fails on purpose, to show what a caught bug looks like. `5-stage-camera-and-popover.reel` shows the camera, word timing, a popover and `@init`; `6-privacy-guard-FAILS.reel` shows `@deny` stopping a render.
 
 ## Environment
 
@@ -222,6 +242,7 @@ reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 | `REELSCRIPT_PIPER` | The Piper program, if `piper` is not on PATH. Piper runs as a separate program and is not bundled. |
 | `REELSCRIPT_KOKORO` | Where Kokoro is installed (default `~/.reelscript/kokoro`). |
 | `REELSCRIPT_TTS_COMMAND` | Any other local engine, as a command line. Placeholders: `{text_file}`, `{out}`, `{voice}`. |
+| `REELSCRIPT_INIT_SCRIPT` | A JavaScript file run in every page of every script, like `@init`. |
 | `REELSCRIPT_HOME` | Settings folder (default `~/.reelscript`). |
 | `REELSCRIPT_OUTPUT_DIR` | Default output folder (default `~/Videos/ReelScript`). |
 | `REELSCRIPT_BROWSER` | Path to a Chromium-based browser. |
@@ -232,6 +253,7 @@ reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 
 - Developed and tested on Windows. macOS and Linux are supported in the code but haven't been tested yet, and neither have the OpenAI and ElevenLabs voices or `webm` output.
 - Chromium-based browsers only (Chrome, Edge, Chromium, Brave).
+- Recording runs in real time, since it films the live page: a 5-minute video takes at least 5 minutes, plus narration and encoding.
 - Records one tab and the page's visuals. The page's own sound (e.g. an embedded video) isn't captured yet. Narration, UI sounds and music are.
 - Native `<select>` popups aren't drawn by headless Chrome, so ReelScript sets the value directly and shows a click. Custom dropdowns are clicked for real.
 

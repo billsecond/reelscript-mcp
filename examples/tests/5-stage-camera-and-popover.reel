@@ -1,0 +1,31 @@
+# Camera, word cues, a popover task screen, a late grid, sideways scrolling and @init.
+# Fast check that really waits:  reelscript-mcp check examples/tests/5-stage-camera-and-popover.reel --live
+@voice kokoro
+@captions on
+@init stage/sample-names.js
+@deny 123-45-6789
+
+goto stage/stage.html
+title 2s Stage test | Camera, popovers and clicks
+say& The task screen opens in a popover. Click {Open tasks} to bring it up.
+click "Open tasks"
+say& Then choose {Closed} to see the finished ones.
+click "Closed"
+expect #out text "Closed tasks: 12"
+zoom #tasks
+say The camera moves in on the task screen while the narrator talks.
+zoom off
+click "Done"
+
+chapter Grid
+wait tr.dg-row
+expect td.owner text "Sample person"
+zoom tbody tr nth=2 2x
+say The grid loads late, and the camera picks out one row.
+pan #wide
+say Pan across to the wide table.
+zoom off
+hover #wide
+scroll right 700
+# top-level await works in js; a thrown error fails the step
+js await new Promise(r => setTimeout(r, 200)); if (document.querySelector('#wide').scrollLeft < 300) throw new Error('the wide table did not scroll')

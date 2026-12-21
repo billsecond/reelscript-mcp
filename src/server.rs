@@ -11,14 +11,15 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const RECORD_DOC: &str = r#"Record a narrated browser video (demo, training, or test evidence) from a short line script in ONE call. Returns only file paths and a one-line quality report; no screenshots. Narration is cached, so re-rendering an edited script is cheap. Pass `script` text, or `file` (a .reel path) to re-render without resending it.
-Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|kokoro[:af_heart]|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME
+Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|kokoro[:af_heart]|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 (after the first step, @speed and @style change only the lines below them; `@speed default` goes back) · @model NAME (the voice's model, e.g. a service's fast one) · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on (otherwise always light) · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME · @init FILE (JavaScript run in every page before its own, e.g. to swap real names for sample ones) · @deny REGEX (privacy guard: if matching text is ever on screen the render fails and no video is kept)
 Steps, one per line (# starts a comment):
- goto URL · say TEXT (speak, then continue) · say& TEXT (keep running steps while speaking) · sync · play AUDIOFILE [caption]
+ goto URL · say TEXT (speak, then continue) · say& TEXT (keep running steps while speaking; mark words with {braces} and each following action waits for its word: say& Click {Closed} to see finished tasks) · sync · play AUDIOFILE [caption]
  click T · dblclick T · hover T · type T "text" · fill T "text" · press Enter|Tab|Control+A · select T "Option" · check T · uncheck T · upload T FILE
- scroll down|up [px] · scroll top|bottom · scroll T · wait 1.5s · wait T · wait hidden T · wait url PART · wait idle
- title Heading | Subtitle · chapter NAME · note T "callout" · note off · highlight T · spotlight T · spotlight off
- expect T [visible|hidden|checked|enabled|disabled] · expect T text "x" · expect url PART · expect text "x" · shot NAME · js EXPR
-T (target) can be visible text or a label ("Sign in", Email), a role plus a name (button "Save", link "Docs"), or a CSS/XPath selector (#id, .cls, [name=q], //a). Add nth=2 for the second match. ${ENV} expands inside values, which keeps secrets out of scripts. On failure, the result lists nearby element names. Use inspect_page to discover targets and check_script for a fast dry run."#;
+ scroll down|up|right|left [px] · scroll top|bottom · scroll T · wait 1.5s · wait T · wait hidden T · wait url PART · wait idle
+ zoom T [1.6x] (camera moves in on it, then pushes in slowly while the narrator talks) · pan T · zoom off
+ title [3s] Heading | Subtitle (with a time it hides itself) · chapter NAME · note T "callout" · note off · highlight T · spotlight T · spotlight off
+ expect T [visible|hidden|checked|enabled|disabled] · expect T text "x" · expect url PART · expect text "x" · shot NAME · js CODE (top-level await works)
+T (target) can be visible text or a label ("Sign in", Email), a role plus a name (button "Save", link "Docs"), or a CSS/XPath selector (#id, .cls, tr.row, tbody tr, [name=q], //a; css=… forces CSS). Add nth=2 for the second match. ${ENV} expands inside values, and ${UPPER_CASE} names inside js and goto, which keeps secrets out of scripts. On failure, the result lists nearby element names. Use inspect_page to discover targets and check_script for a fast dry run."#;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RecordArgs {
@@ -39,7 +40,11 @@ pub struct RecordArgs {
 #[derive(Deserialize, JsonSchema)]
 pub struct VoiceArgs {
     /// A Piper .onnx file or its folder, a speech service's key file (.txt holding its URL and key; pass the path, don't read it), the name of a listed voice, provider[:voice] (kokoro:af_heart, openai:nova), or auto
+    #[serde(default)]
     pub voice: String,
+    /// The speech service's model to use from now on (`default` = the one in its key file); voice may then be empty
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -48,6 +53,9 @@ pub struct CheckArgs {
     pub script: Option<String>,
     #[serde(default)]
     pub file: Option<String>,
+    /// Really wait (`wait 2s`, slow page loads, full timeouts) for pages that load in stages; still no recording or narration
+    #[serde(default)]
+    pub live: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -104,7 +112,7 @@ impl Reel {
     async fn record_video(&self, Parameters(a): Parameters<RecordArgs>) -> Result<String, String> {
         let (script, base, name) = load(a.script, a.file)?;
         let _g = self.busy.lock().await;
-        let req = Request { script, base_dir: base, out: a.out, default_name: name, check_only: false, voice: a.voice };
+        let req = Request { script, base_dir: base, out: a.out, default_name: name, check_only: false, live: false, voice: a.voice };
         match runner::render(req, &log).await {
             Ok(r) if r.ok() => Ok(r.summary()),
             Ok(r) => Err(r.summary()),
@@ -114,12 +122,12 @@ impl Reel {
 
     #[tool(
         name = "check_script",
-        description = "Dry-run a .reel script at full speed with no recording or narration. Finds broken targets, failed expects and syntax errors in seconds. Same arguments as record_video."
+        description = "Dry-run a .reel script at full speed with no recording or narration. Finds broken targets, failed expects and syntax errors in seconds. Same arguments as record_video, plus live: true for pages that load in stages (it then honours waits and full timeouts)."
     )]
     async fn check_script(&self, Parameters(a): Parameters<CheckArgs>) -> Result<String, String> {
         let (script, base, name) = load(a.script, a.file)?;
         let _g = self.busy.lock().await;
-        let req = Request { script, base_dir: base, out: None, default_name: name, check_only: true, voice: None };
+        let req = Request { script, base_dir: base, out: None, default_name: name, check_only: true, live: a.live, voice: None };
         match runner::render(req, &log).await {
             Ok(r) if r.ok() => Ok(r.summary()),
             Ok(r) => Err(r.summary()),
@@ -148,7 +156,7 @@ impl Reel {
         description = "Change the default narrator for all future videos, e.g. to a Piper voice file or a speech service. Speaks a test line first and keeps the old voice if that fails. Returns a sample to listen to."
     )]
     async fn set_voice(&self, Parameters(a): Parameters<VoiceArgs>) -> Result<String, String> {
-        tts::set_voice(&a.voice, None).await.map_err(|e| format!("{e:#}"))
+        tts::set_voice(&a.voice, None, a.model.as_deref()).await.map_err(|e| format!("{e:#}"))
     }
 
     #[tool(

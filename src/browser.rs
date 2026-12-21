@@ -26,6 +26,8 @@ pub struct LaunchOpts {
     pub dark: bool,
     pub browser: Option<String>,
     pub profile_dir: Option<PathBuf>,
+    /// Scripts run in every page before the page's own (`@init FILE`)
+    pub init: Vec<String>,
 }
 
 pub struct Tab {
@@ -83,10 +85,11 @@ impl Tab {
     pub async fn launch(o: &LaunchOpts) -> Result<Tab> {
         let exe = find_browser(o.browser.as_deref())
             .ok_or_else(|| anyhow!("No Chrome/Edge/Chromium found. Install Chrome or set REELSCRIPT_BROWSER to a Chromium-based browser executable."))?;
+        crate::cleanup::sweep_old_profiles();
         let (profile, temp_profile) = match &o.profile_dir {
             Some(p) => (p.clone(), None),
             None => {
-                let p = std::env::temp_dir().join(format!("reelscript-{}-{}", std::process::id(), rand_suffix()));
+                let p = std::env::temp_dir().join(format!("{}{}-{}", crate::cleanup::PROFILE_PREFIX, std::process::id(), rand_suffix()));
                 (p.clone(), Some(p))
             }
         };
@@ -120,15 +123,17 @@ impl Tab {
                 .map_err(|e| anyhow!(e))?,
         )
         .await?;
-        if o.dark {
-            page.execute(
-                SetEmulatedMediaParams::builder()
-                    .feature(MediaFeature::new("prefers-color-scheme", "dark"))
-                    .build(),
-            )
-            .await?;
-        }
+        // Always pinned, so a script records the same on a computer set to dark mode as on one set to light.
+        page.execute(
+            SetEmulatedMediaParams::builder()
+                .feature(MediaFeature::new("prefers-color-scheme", if o.dark { "dark" } else { "light" }))
+                .build(),
+        )
+        .await?;
         page.evaluate_on_new_document(PAGE_JS).await.context("installing page script")?;
+        for code in &o.init {
+            page.evaluate_on_new_document(code.as_str()).await.context("installing the @init script")?;
+        }
         Ok(Tab { browser, page, handler, temp_profile })
     }
 
@@ -180,6 +185,18 @@ impl Tab {
             tokio::time::sleep(Duration::from_millis(if attempt < 5 { 60 } else { 200 })).await;
         }
         Err(last)
+    }
+
+    /// Run a script's own `js` step like the DevTools console does: top-level `await` works and a
+    /// returned promise is waited for.
+    pub async fn js_user(&self, code: &str) -> Result<Value> {
+        let p = EvaluateParams::builder().expression(code).await_promise(true).return_by_value(true).repl_mode(true).build().map_err(|e| anyhow!(e))?;
+        let r = self.page.execute(p).await?;
+        if let Some(ex) = &r.result.exception_details {
+            let msg = ex.exception.as_ref().and_then(|o| o.description.clone()).unwrap_or_else(|| ex.text.clone());
+            bail!("{}", msg.lines().next().unwrap_or("").trim_start_matches("Error: "));
+        }
+        Ok(r.result.result.value.clone().unwrap_or(Value::Null))
     }
 
     /// Call the in-page library, injecting it first if this document lacks it.
@@ -253,12 +270,12 @@ impl Tab {
         Ok(())
     }
 
-    pub async fn wheel(&self, x: f64, y: f64, dy: f64) -> Result<()> {
+    pub async fn wheel(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         let p = DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseWheel)
             .x(x)
             .y(y)
-            .delta_x(0.0)
+            .delta_x(dx)
             .delta_y(dy)
             .build()
             .map_err(|e| anyhow!(e))?;

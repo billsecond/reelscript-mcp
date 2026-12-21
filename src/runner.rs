@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType;
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +22,8 @@ pub struct Request {
     pub out: Option<String>,
     pub default_name: Option<String>,
     pub check_only: bool,
+    /// With `check_only`: really wait (waits, page loads, full timeouts), still without recording or narration
+    pub live: bool,
     /// Narrate this one recording with another voice (wins over the script's `@voice`)
     pub voice: Option<String>,
 }
@@ -150,6 +152,13 @@ struct Run<'a> {
     tab: &'a Tab,
     s: Settings,
     check: bool,
+    live: bool,
+    /// when the marked `{words}` of the sentence being spoken are said; each waits for the next action
+    word_cues: VecDeque<f64>,
+    /// how long the title card must stay (its own duration, else 1.4 s)
+    title_min: f64,
+    /// the @deny pattern that matched, if any: the recording is then thrown away
+    denied: Option<String>,
     t0: Instant,
     cursor: (f64, f64),
     narration_end: f64,
@@ -158,6 +167,8 @@ struct Run<'a> {
     cues: Vec<Cue>,
     chapters: Vec<(f64, String)>,
     title_since: Option<f64>,
+    /// the card hides itself (`title 3s …`)
+    title_auto: bool,
     clips: HashMap<String, Clip>,
     base: PathBuf,
     out_dir: PathBuf,
@@ -262,15 +273,17 @@ impl<'a> Run<'a> {
         let f = self.locate(t).await?;
         let (x, y) = f.center();
         self.move_cursor(x, y).await?;
-        self.dwell(90.0).await;
+        // rest on the target first so viewers see where the click lands, then press visibly
+        self.dwell(240.0).await;
         self.sfx("click");
         if !self.check {
             self.tab.rs(&format!("ripple({x},{y})")).await.ok();
+            self.dwell(110.0).await;
         }
         self.tab.click_at(x, y, count).await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
         self.tab.settle(self.timeout()).await;
-        self.dwell(250.0).await;
+        self.dwell(420.0).await;
         Ok(())
     }
 
@@ -281,8 +294,9 @@ impl<'a> Run<'a> {
         }
     }
 
-    async fn say(&mut self, text: &str, clip: Option<(PathBuf, f64)>, wait: bool) -> Result<()> {
+    async fn say(&mut self, text: &str, clip: Option<(PathBuf, f64)>, wait: bool, marks: &[f64]) -> Result<()> {
         self.wait_narration().await;
+        self.word_cues.clear();
         if self.check {
             return Ok(());
         }
@@ -294,6 +308,8 @@ impl<'a> Run<'a> {
             }
             None => (text.chars().count() as f64 / 15.0).max(1.2), // silent narration (voice none)
         };
+        // Speech is close to even per letter, so a word's place in the text is a good guess at its time.
+        self.word_cues.extend(marks.iter().map(|m| at + dur * m));
         let cues = if text.trim().is_empty() { vec![] } else { media::chunk_caption(text, at, dur) };
         if self.s.captions && !cues.is_empty() {
             let my_gen = self.caption_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -322,17 +338,36 @@ impl<'a> Run<'a> {
     }
 
     async fn hide_title_if_needed(&mut self, step: &Cmd) -> Result<()> {
-        let passive = matches!(step, Cmd::Say { .. } | Cmd::Play { .. } | Cmd::Sync | Cmd::WaitMs(_) | Cmd::Chapter(_) | Cmd::Title(_));
-        if let (Some(since), false) = (self.title_since, passive) {
+        if let (Some(since), false) = (self.title_since, passive(step)) {
             let shown = self.now() - since;
-            if shown < 1.4 && !self.check {
-                tokio::time::sleep(Duration::from_secs_f64(1.4 - shown)).await;
+            if self.title_auto && shown >= self.title_min {
+                self.title_since = None; // it already hid itself
+                return Ok(());
+            }
+            if shown < self.title_min && !self.check {
+                tokio::time::sleep(Duration::from_secs_f64(self.title_min - shown)).await;
             }
             self.tab.rs("title(null)").await.ok();
             self.title_since = None;
             self.dwell(450.0).await;
         }
         Ok(())
+    }
+
+    /// An action that a `{word}` in the sentence being spoken is timing: start it so it lands on the word.
+    async fn wait_for_word(&mut self, step: &Cmd) {
+        if passive(step) || matches!(step, Cmd::Js(_) | Cmd::Shot(_) | Cmd::Expect(_)) {
+            return;
+        }
+        if let Some(at) = self.word_cues.pop_front() {
+            // the cursor's trip (about half a second) and its pause on the target come before the click
+            let pointer = matches!(step, Cmd::Click(_) | Cmd::DblClick(_) | Cmd::Hover(_) | Cmd::Check(..) | Cmd::Select(..) | Cmd::Type(..) | Cmd::Fill(..));
+            let lead = if pointer { 0.55 + 0.24 * self.s.pace } else { 0.1 };
+            let rem = at - lead - self.now();
+            if rem > 0.0 && !self.check {
+                tokio::time::sleep(Duration::from_secs_f64(rem)).await;
+            }
+        }
     }
 
     async fn expect(&mut self, e: &Expect) -> Result<()> {
@@ -417,10 +452,30 @@ impl<'a> Run<'a> {
     }
 
     async fn exec(&mut self, step: &Step) -> Result<()> {
+        self.wait_for_word(&step.cmd).await;
         self.hide_title_if_needed(&step.cmd).await?;
         if !self.check {
             self.tab.rs(&format!("sync({},{},{})", self.cursor.0, self.cursor.1, self.s.cursor)).await.ok();
         }
+        self.guard().await?;
+        self.run_step(step).await?;
+        self.guard().await
+    }
+
+    /// `@deny`: fail as soon as text matching a pattern has been on screen.
+    async fn guard(&mut self) -> Result<()> {
+        if self.s.deny.is_empty() {
+            return Ok(());
+        }
+        let hit = self.tab.rs(&format!("guard({})", serde_json::to_string(&self.s.deny)?)).await?;
+        if let Some(p) = hit.as_str() {
+            self.denied = Some(p.to_string());
+            bail!("privacy guard: text matching @deny /{p}/ appeared on screen");
+        }
+        Ok(())
+    }
+
+    async fn run_step(&mut self, step: &Step) -> Result<()> {
         match &step.cmd {
             Cmd::Goto(u) => {
                 let url = match (&self.s.url, u.contains("://") || u.starts_with("about:") || u.starts_with("data:") || u.starts_with("file:")) {
@@ -435,13 +490,13 @@ impl<'a> Run<'a> {
                 self.tab.goto(&url, self.timeout()).await?;
                 self.dwell(350.0).await;
             }
-            Cmd::Say { text, wait } => {
-                let clip = self.clips.get(text).map(|c| (c.path.clone(), c.seconds));
-                self.say(text, clip, *wait).await?;
+            Cmd::Say { text, wait, marks, tone } => {
+                let clip = self.clips.get(&clip_key(text, tone)).map(|c| (c.path.clone(), c.seconds));
+                self.say(text, clip, *wait, marks).await?;
             }
             Cmd::Play { path, caption, wait } => {
                 let clip = self.clips.get(&format!("file:{path}")).map(|c| (c.path.clone(), c.seconds));
-                self.say(caption.as_deref().unwrap_or(""), clip, *wait).await?;
+                self.say(caption.as_deref().unwrap_or(""), clip, *wait, &[]).await?;
             }
             Cmd::Sync => self.wait_narration().await,
             Cmd::Click(t) => self.click(t, 1).await?,
@@ -525,11 +580,11 @@ impl<'a> Run<'a> {
                 self.sfx("click");
                 self.dwell(500.0).await;
             }
-            Cmd::ScrollBy(px) => {
+            Cmd::ScrollBy(dx, dy) => {
                 let (x, y) = if self.cursor.0 < 0.0 { (self.s.vw as f64 / 2.0, self.s.vh as f64 / 2.0) } else { self.cursor };
                 let steps = 10;
                 for _ in 0..steps {
-                    self.tab.wheel(x, y, *px as f64 / steps as f64).await?;
+                    self.tab.wheel(x, y, *dx as f64 / steps as f64, *dy as f64 / steps as f64).await?;
                     if !self.check {
                         tokio::time::sleep(Duration::from_millis((32.0 * self.s.pace.max(0.4)) as u64)).await;
                     }
@@ -547,7 +602,7 @@ impl<'a> Run<'a> {
                 self.dwell(300.0).await;
             }
             Cmd::WaitMs(ms) => {
-                if !self.check {
+                if !self.check || self.live {
                     tokio::time::sleep(Duration::from_millis(*ms)).await;
                 }
             }
@@ -578,10 +633,13 @@ impl<'a> Run<'a> {
                 self.tab.settle(self.timeout()).await;
             }
             Cmd::WaitIdle => self.tab.settle(self.timeout()).await,
-            Cmd::Title(t) => match t {
+            Cmd::Title(t, dur) => match t {
                 Some((h, p)) => {
-                    self.tab.rs(&format!("title({},{})", serde_json::to_string(h)?, serde_json::to_string(p)?)).await?;
+                    let hide = if self.check { 1 } else { dur.unwrap_or(0) };
+                    self.tab.rs(&format!("title({},{},{hide})", serde_json::to_string(h)?, serde_json::to_string(p)?)).await?;
                     self.title_since = Some(self.now());
+                    self.title_min = dur.map_or(1.4, |d| d as f64 / 1000.0);
+                    self.title_auto = dur.is_some();
                     self.dwell(500.0).await;
                 }
                 None => {
@@ -623,6 +681,27 @@ impl<'a> Run<'a> {
                     self.dwell(400.0).await;
                 }
             },
+            Cmd::Zoom(t, level) => {
+                let r = match t {
+                    Some(t) => self.locate(t).await?.rect(),
+                    None => Value::Null,
+                };
+                let ms = if self.check { 0 } else { (1000.0 * self.s.pace.clamp(0.6, 1.4)) as u64 };
+                self.tab.rs(&format!("camera({r},{},{ms})", level.map_or("null".into(), |l| l.to_string()))).await?;
+                if !self.check {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                self.dwell(250.0).await;
+            }
+            Cmd::Pan(t) => {
+                let r = self.locate(t).await?.rect();
+                let ms = if self.check { 0 } else { (900.0 * self.s.pace.clamp(0.6, 1.4)) as u64 };
+                self.tab.rs(&format!("camera({r},null,{ms})")).await?;
+                if !self.check {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                self.dwell(250.0).await;
+            }
             Cmd::Expect(e) => self.expect(e).await?,
             Cmd::Shot(name) => {
                 let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
@@ -631,12 +710,22 @@ impl<'a> Run<'a> {
                 self.shots.push(p);
             }
             Cmd::Js(code) => {
-                self.tab.js(code).await?;
+                self.tab.js_user(code).await?;
                 self.tab.settle(self.timeout()).await;
             }
         }
         Ok(())
     }
+}
+
+/// Steps that don't touch the page: narration, waits, cards.
+fn passive(c: &Cmd) -> bool {
+    matches!(c, Cmd::Say { .. } | Cmd::Play { .. } | Cmd::Sync | Cmd::WaitMs(_) | Cmd::Chapter(_) | Cmd::Title(..))
+}
+
+/// A narration line and how it is spoken (a mid-script `@speed`/`@style` makes a different clip).
+fn clip_key(text: &str, tone: &script::Tone) -> String {
+    if *tone == script::Tone::default() { text.to_string() } else { format!("{:?}|{:?}|{text}", tone.speed, tone.style) }
 }
 
 fn sanitize(name: &str) -> String {
@@ -653,7 +742,9 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     if req.check_only {
         s.pace = 0.0;
         s.typing_ms = 0;
-        s.timeout_ms = s.timeout_ms.min(4000);
+        if !req.live {
+            s.timeout_ms = s.timeout_ms.min(4000);
+        }
     }
 
     // ---- output location ----
@@ -682,34 +773,45 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     if let Some(v) = &req.voice {
         s.voice = tts::override_spec(v)?;
     }
-    let voice = tts::resolve(&s.voice, s.speed, s.style.clone())?;
+    let mut voice = tts::resolve(&s.voice, s.speed, s.style.clone())?;
+    voice.model = s.model.clone().or(voice.model);
     let mut clips: HashMap<String, Clip> = HashMap::new();
     if !req.check_only {
         media::ffmpeg().await?;
-        let texts: Vec<String> = {
-            let mut v: Vec<String> = steps
+        // each line with the voice settings in force where it is (`@speed`/`@style` can change mid-script)
+        let lines: Vec<(String, String, tts::Voice)> = {
+            let mut v: Vec<(String, String, tts::Voice)> = steps
                 .iter()
-                .filter_map(|st| if let Cmd::Say { text, .. } = &st.cmd { Some(text.clone()) } else { None })
+                .filter_map(|st| match &st.cmd {
+                    Cmd::Say { text, tone, .. } => {
+                        let mut vc = voice.clone();
+                        vc.speed = tone.speed.unwrap_or(vc.speed);
+                        vc.style = match &tone.style {
+                            Some(x) if x.is_empty() => None,
+                            Some(x) => Some(x.clone()),
+                            None => vc.style,
+                        };
+                        Some((clip_key(text, tone), text.clone(), vc))
+                    }
+                    _ => None,
+                })
                 .collect();
-            v.sort();
-            v.dedup();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v.dedup_by(|a, b| a.0 == b.0);
             v
         };
-        if voice.provider != "none" && !texts.is_empty() {
-            progress(&format!("synthesizing {} narration line(s) with {}", texts.len(), voice.provider));
-            let results: Vec<(String, Result<Clip>)> = futures::stream::iter(texts.into_iter().map(|t| {
-                let v = voice.clone();
-                async move {
-                    let r = tts::synth(&t, &v).await;
-                    (t, r)
-                }
+        if voice.provider != "none" && !lines.is_empty() {
+            progress(&format!("synthesizing {} narration line(s) with {}", lines.len(), voice.provider));
+            let results: Vec<(String, String, Result<Clip>)> = futures::stream::iter(lines.into_iter().map(|(k, t, v)| async move {
+                let r = tts::synth(&t, &v).await;
+                (k, t, r)
             }))
             .buffer_unordered(4)
             .collect()
             .await;
-            for (t, r) in results {
+            for (k, t, r) in results {
                 let c = r.with_context(|| format!("narration \"{}\"", t.chars().take(60).collect::<String>()))?;
-                clips.insert(t, c);
+                clips.insert(k, c);
             }
         }
         for st in &steps {
@@ -727,6 +829,14 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         }
     }
 
+    // ---- page set-up scripts: @init FILE lines, then REELSCRIPT_INIT_SCRIPT ----
+    let mut init = vec![];
+    let env_init = std::env::var("REELSCRIPT_INIT_SCRIPT").ok().filter(|p| !p.trim().is_empty());
+    for (p, from_env) in s.init.iter().map(|p| (p.clone(), false)).chain(env_init.map(|p| (p, true))) {
+        let path = if from_env { PathBuf::from(&p) } else { resolve_path(&req.base_dir, &p) };
+        init.push(std::fs::read_to_string(&path).with_context(|| format!("init script {}", path.display()))?);
+    }
+
     // ---- browser ----
     progress("launching browser");
     let tab = Tab::launch(&LaunchOpts {
@@ -737,6 +847,7 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         dark: s.dark,
         browser: s.browser.clone(),
         profile_dir: s.profile.as_deref().map(profile_dir),
+        init,
     })
     .await?;
 
@@ -746,6 +857,11 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         tab: &tab,
         s: s.clone(),
         check: req.check_only,
+        live: req.live,
+        word_cues: VecDeque::new(),
+        title_min: 1.4,
+        title_auto: false,
+        denied: None,
         t0: Instant::now(),
         cursor: (s.vw as f64 * 0.55, s.vh as f64 * 0.62),
         narration_end: 0.0,
@@ -817,11 +933,31 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
             Ok(()) => ok_steps += 1,
             Err(e) => {
                 failures.push(Failure { line: st.line, raw: st.raw.clone(), msg: format!("{e:#}") });
-                if run.s.stop_on_fail {
+                if run.s.stop_on_fail || run.denied.is_some() {
                     break;
                 }
             }
         }
+    }
+    // the narration and closing frames could still show it, so check once more at the end
+    if run.denied.is_none() && !run.s.deny.is_empty() {
+        run.wait_narration().await;
+        if let Err(e) = run.guard().await {
+            failures.push(Failure { line: steps.last().map_or(0, |s| s.line), raw: "(end of script)".into(), msg: format!("{e:#}") });
+        }
+    }
+    if run.denied.is_some() {
+        // never keep a recording that showed text the script said must not appear
+        if let Some(rec) = rec {
+            let _ = rec.stop().await;
+        }
+        drop(run);
+        tab.close().await;
+        let _ = std::fs::remove_dir_all(&work);
+        if let Some(f) = failures.last_mut() {
+            f.msg += "; the recording was deleted and no video was written";
+        }
+        return Ok(Report { failures, steps_total: steps.len(), steps_ok: ok_steps, check_only: req.check_only, elapsed: started.elapsed().as_secs_f64(), ..Default::default() });
     }
 
     let mut report = Report {
@@ -833,7 +969,7 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         size: (out_w, out_h),
         fps: s.fps,
         format: s.format.clone(),
-        voice: voice.label(),
+        voice: voice.label_with_model(),
         ..Default::default()
     };
 
@@ -941,7 +1077,7 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
 
 /// Compact, selector-ready list of what a page offers.
 pub async fn inspect(url: &str, max: usize, profile: Option<&str>, vw: u32, vh: u32) -> Result<String> {
-    let tab = Tab::launch(&LaunchOpts { vw, vh, scale: 1.0, headed: false, dark: false, browser: None, profile_dir: profile.map(profile_dir) }).await?;
+    let tab = Tab::launch(&LaunchOpts { vw, vh, scale: 1.0, headed: false, dark: false, browser: None, profile_dir: profile.map(profile_dir), init: vec![] }).await?;
     let r: Result<String> = async {
         let u = if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") { url.to_string() } else { format!("https://{url}") };
         tab.goto(&u, Duration::from_secs(15)).await?;
@@ -964,7 +1100,7 @@ pub async fn inspect(url: &str, max: usize, profile: Option<&str>, vw: u32, vh: 
 /// Open a visible browser with a persistent profile so the user can sign in once.
 pub async fn save_login(url: &str, profile: &str, max_minutes: u64) -> Result<String> {
     let dir = profile_dir(profile);
-    let mut tab = Tab::launch(&LaunchOpts { vw: 1280, vh: 800, scale: 1.0, headed: true, dark: false, browser: None, profile_dir: Some(dir.clone()) }).await?;
+    let mut tab = Tab::launch(&LaunchOpts { vw: 1280, vh: 800, scale: 1.0, headed: true, dark: false, browser: None, profile_dir: Some(dir.clone()), init: vec![] }).await?;
     let u = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
     tab.goto(&u, Duration::from_secs(20)).await.ok();
     tab.wait_closed(Duration::from_secs(max_minutes * 60)).await;

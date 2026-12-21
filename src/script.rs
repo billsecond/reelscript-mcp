@@ -16,7 +16,7 @@ impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
             "role" => write!(f, "{} \"{}\"", self.role.as_deref().unwrap_or(""), self.q),
-            "sel" => write!(f, "{}", self.q),
+            "sel" | "auto" => write!(f, "{}", self.q),
             _ => write!(f, "\"{}\"", self.q),
         }?;
         if self.nth > 0 {
@@ -39,10 +39,19 @@ pub enum Expect {
     Title(String),
 }
 
+/// How one line is spoken, when a mid-script `@speed` or `@style` changed it. None = the script's setting.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tone {
+    pub speed: Option<f64>,
+    /// Some("") = no style for these lines
+    pub style: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Goto(String),
-    Say { text: String, wait: bool },
+    /// `marks`: where each `{word}` falls in the sentence (0..1), so the next actions wait for it.
+    Say { text: String, wait: bool, marks: Vec<f64>, tone: Tone },
     Play { path: String, caption: Option<String>, wait: bool },
     Sync,
     Click(Target),
@@ -54,7 +63,8 @@ pub enum Cmd {
     Select(Target, String),
     Check(Target, bool),
     Upload(Target, String),
-    ScrollBy(i64),
+    /// (dx, dy) in pixels
+    ScrollBy(i64, i64),
     ScrollEdge(bool),
     ScrollTo(Target),
     WaitMs(u64),
@@ -62,7 +72,11 @@ pub enum Cmd {
     WaitGone(Target),
     WaitUrl(String),
     WaitIdle,
-    Title(Option<(String, String)>),
+    /// heading, subtitle, and how long it stays (None: until the next action)
+    Title(Option<(String, String)>, Option<u64>),
+    /// Camera: zoom onto a target (None = back to the whole page) at a level (None = 1.6, or the current one for `pan`)
+    Zoom(Option<Target>, Option<f64>),
+    Pan(Target),
     Chapter(String),
     Note(Option<(Target, String)>),
     Highlight(Target, u64),
@@ -115,6 +129,12 @@ pub struct Settings {
     pub stop_on_fail: bool,
     pub timeout_ms: u64,
     pub title: Option<String>,
+    /// Voice model (service, openai, elevenlabs); None = the saved or default one
+    pub model: Option<String>,
+    /// Scripts run in every page before its own scripts (`@init FILE`, repeatable)
+    pub init: Vec<String>,
+    /// Privacy guard: fail and keep no video if text matching any of these appears (`@deny REGEX`, repeatable)
+    pub deny: Vec<String>,
 }
 
 impl Settings {
@@ -154,6 +174,9 @@ impl Settings {
             stop_on_fail: true,
             timeout_ms: 10_000,
             title: None,
+            model: None,
+            init: vec![],
+            deny: vec![],
         };
         match mode {
             "training" => {
@@ -233,6 +256,16 @@ impl Settings {
             "onfail" => self.stop_on_fail = val.eq_ignore_ascii_case("stop"),
             "timeout" => self.timeout_ms = num(val)? as u64,
             "title" => self.title = Some(val.to_string()),
+            "model" => self.model = Some(val.trim().trim_matches('"').to_string()).filter(|m| !m.is_empty()),
+            "init" => self.init.push(val.trim().trim_matches('"').to_string()),
+            "deny" => {
+                let re = val.trim();
+                let re = re.strip_prefix('/').and_then(|r| r.strip_suffix('/')).unwrap_or(re);
+                if re.is_empty() {
+                    bail!("@deny needs a pattern, e.g. @deny \\b\\d{{3}}-\\d{{2}}-\\d{{4}}\\b");
+                }
+                self.deny.push(re.to_string());
+            }
             other => bail!("unknown setting @{other}"),
         }
         Ok(())
@@ -298,8 +331,43 @@ const ROLES: &[&str] = &[
     "listitem", "row", "cell", "dialog", "slider", "spinbutton", "treeitem", "listbox", "menu", "navigation", "region", "label",
 ];
 
-fn looks_like_selector(s: &str) -> bool {
-    s.starts_with('#')
+/// HTML element names, so `tr.dg-row`, `tbody tr` and `a.link` read as CSS rather than as visible text.
+const TAGS: &[&str] = &[
+    "a", "abbr", "article", "aside", "audio", "b", "blockquote", "body", "button", "canvas", "caption", "code", "col", "colgroup", "dd", "details",
+    "dialog", "div", "dl", "dt", "em", "fieldset", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "i", "iframe",
+    "img", "input", "label", "legend", "li", "main", "menu", "nav", "ol", "optgroup", "option", "output", "p", "picture", "pre", "progress",
+    "section", "select", "small", "span", "strong", "summary", "svg", "table", "tbody", "td", "textarea", "tfoot", "th", "thead", "tr", "ul",
+    "video",
+];
+
+/// One compound selector such as `tr`, `tr.dg-row`, `a#home`, `input[type=x]`, `li:first-child` or a
+/// custom element `my-grid.big`. `has_extra` says whether it had more than a bare tag name.
+fn compound(s: &str) -> Option<bool> {
+    let tag_end = s.find(['.', '#', '[', ':']).unwrap_or(s.len());
+    let tag = &s[..tag_end];
+    let custom = tag.contains('-') && tag.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    let ok_tag = TAGS.contains(&tag) || custom || tag == "*";
+    if !ok_tag || tag.chars().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let rest = &s[tag_end..];
+    // a class or id must start with a letter, `_` or `-` (so `v2.0` or `fig.1` stay text)
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '.' || c == '#' {
+            match chars.peek() {
+                Some(n) if n.is_ascii_alphabetic() || *n == '_' || *n == '-' => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(!rest.is_empty() || custom)
+}
+
+/// "sel": clearly CSS or XPath. "auto": made of tag names (`tr.dg-row`, `tbody tr`), so CSS first, then
+/// visible text, since `main menu` could be either.
+fn selector_kind(s: &str) -> Option<&'static str> {
+    if s.starts_with('#')
         || s.starts_with('.')
         || s.starts_with('[')
         || s.starts_with("//")
@@ -308,6 +376,16 @@ fn looks_like_selector(s: &str) -> bool {
         || s.contains(" > ")
         || s.contains(":nth")
         || s.contains("::")
+    {
+        return Some("sel");
+    }
+    // `tr.dg-row`, `a.link`, `table tbody tr`, `ul > li.active`; a lone tag name like `select` stays text
+    let parts: Vec<&str> = s.split_whitespace().filter(|p| !matches!(*p, ">" | "+" | "~")).collect();
+    let each: Option<Vec<bool>> = parts.iter().map(|p| compound(p)).collect();
+    match each {
+        Some(v) if v.iter().any(|x| *x) || v.len() >= 2 => Some("auto"),
+        _ => None,
+    }
 }
 
 fn target(toks: &[Tok]) -> Result<Target> {
@@ -340,8 +418,8 @@ fn target(toks: &[Tok]) -> Result<Target> {
     if let Some(rest) = joined.strip_prefix("text=") {
         return Ok(Target { kind: "text", q: rest.trim_matches('"').to_string(), role: None, nth });
     }
-    if looks_like_selector(&joined) {
-        return Ok(Target { kind: "sel", q: joined, role: None, nth });
+    if let Some(kind) = selector_kind(&joined) {
+        return Ok(Target { kind, q: joined, role: None, nth });
     }
     Ok(Target { kind: "text", q: joined, role: None, nth })
 }
@@ -377,6 +455,48 @@ pub fn expand_env(s: &str) -> String {
     out
 }
 
+/// For code and addresses (`js`, `goto`): `${NAME}` is replaced only when NAME is upper case and set,
+/// so a JavaScript template string such as `${count}` is left alone.
+pub fn expand_env_in_code(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        let name_len = tail.find('}').filter(|&j| j > 0 && tail[..j].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'));
+        match name_len.and_then(|j| std::env::var(&tail[..j]).ok().map(|v| (j, v))) {
+            Some((j, v)) => {
+                out.push_str(&v);
+                rest = &tail[j + 1..];
+            }
+            None => {
+                out.push_str("${");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `Click {Closed} to see finished tasks` → the text without braces, and where each marked word starts (0..1).
+fn word_marks(text: &str) -> (String, Vec<f64>) {
+    if !text.contains('{') {
+        return (text.to_string(), vec![]);
+    }
+    let mut clean = String::new();
+    let mut at = vec![];
+    for c in text.chars() {
+        match c {
+            '{' => at.push(clean.chars().count()),
+            '}' => {}
+            _ => clean.push(c),
+        }
+    }
+    let n = clean.chars().count().max(1) as f64;
+    (clean, at.into_iter().map(|i| i as f64 / n).collect())
+}
+
 fn ms(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(v) = s.strip_suffix("ms") {
@@ -399,6 +519,7 @@ pub fn parse(src: &str) -> Result<Script> {
     let mut raw_settings: Vec<(usize, String, String)> = vec![];
     let mut steps = vec![];
     let mut errors = vec![];
+    let mut tone = Tone::default();
     for (i, line) in src.lines().enumerate() {
         let n = i + 1;
         let l = line.trim();
@@ -407,11 +528,31 @@ pub fn parse(src: &str) -> Result<Script> {
         }
         if let Some(rest) = l.strip_prefix('@') {
             let (k, v) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            raw_settings.push((n, k.to_lowercase(), v.trim().to_string()));
+            let (k, v) = (k.to_lowercase(), v.trim());
+            // after the first step, @speed and @style change how the following lines are spoken
+            if !steps.is_empty() && (k == "speed" || k == "style") {
+                let reset = matches!(v.to_lowercase().as_str(), "" | "default" | "reset");
+                if k == "speed" {
+                    match (reset, v.trim_end_matches('x').parse::<f64>()) {
+                        (true, _) => tone.speed = None,
+                        (false, Ok(x)) => tone.speed = Some(x.clamp(0.5, 2.0)),
+                        (false, Err(_)) => errors.push(format!("line {n}: @speed: '{v}' is not a number")),
+                    }
+                } else {
+                    tone.style = if reset { None } else if matches!(v.to_lowercase().as_str(), "off" | "none") { Some(String::new()) } else { Some(v.to_string()) };
+                }
+                continue;
+            }
+            raw_settings.push((n, k, v.to_string()));
             continue;
         }
         match parse_line(l) {
-            Ok(cmd) => steps.push(Step { line: n, raw: l.to_string(), cmd }),
+            Ok(mut cmd) => {
+                if let Cmd::Say { tone: t, .. } = &mut cmd {
+                    *t = tone.clone();
+                }
+                steps.push(Step { line: n, raw: l.to_string(), cmd })
+            }
             Err(e) => errors.push(format!("line {n}: {e}  ← `{l}`")),
         }
     }
@@ -448,22 +589,31 @@ fn parse_line(l: &str) -> Result<Cmd> {
             if rest.is_empty() {
                 bail!("say needs text");
             }
-            return Ok(Cmd::Say { text: rest.trim_matches('"').to_string(), wait: cmd == "say" });
+            let (text, marks) = word_marks(rest.trim_matches('"'));
+            if !marks.is_empty() && cmd == "say" {
+                bail!("{{word}} cues time the steps that run while speaking, so they need say& (say waits until the sentence ends)");
+            }
+            return Ok(Cmd::Say { text, wait: cmd == "say", marks, tone: Tone::default() });
         }
-        "js" => return Ok(Cmd::Js(rest.to_string())),
+        "js" => return Ok(Cmd::Js(expand_env_in_code(rest))),
         "title" => {
             if rest.eq_ignore_ascii_case("off") {
-                return Ok(Cmd::Title(None));
+                return Ok(Cmd::Title(None, None));
             }
+            // `title 3s Heading | Subtitle`: the card hides itself after 3 seconds
+            let (dur, rest) = match rest.split_once(char::is_whitespace) {
+                Some((d, r)) if (d.ends_with('s') || d.ends_with("ms")) && ms(d).is_some() => (ms(d), r.trim()),
+                _ => (None, rest),
+            };
             let (h, p) = rest.split_once('|').unwrap_or((rest, ""));
-            return Ok(Cmd::Title(Some((h.trim().trim_matches('"').to_string(), p.trim().trim_matches('"').to_string()))));
+            return Ok(Cmd::Title(Some((h.trim().trim_matches('"').to_string(), p.trim().trim_matches('"').to_string())), dur));
         }
         "chapter" => return Ok(Cmd::Chapter(rest.trim_matches('"').to_string())),
         "goto" | "open" => {
             if rest.is_empty() {
                 bail!("goto needs a URL");
             }
-            return Ok(Cmd::Goto(rest.trim_matches('"').to_string()));
+            return Ok(Cmd::Goto(expand_env_in_code(rest.trim_matches('"'))));
         }
         _ => {}
     }
@@ -510,9 +660,11 @@ fn parse_line(l: &str) -> Result<Cmd> {
             need(1)?;
             let first = t[0].s.to_lowercase();
             match (first.as_str(), t[0].quoted) {
-                ("down", false) | ("up", false) => {
-                    let px = t.get(1).and_then(|x| x.s.trim_end_matches("px").parse::<i64>().ok()).unwrap_or(600);
-                    Cmd::ScrollBy(if first == "up" { -px } else { px })
+                ("down" | "up" | "right" | "left", false) => {
+                    let across = first == "right" || first == "left";
+                    let px = t.get(1).and_then(|x| x.s.trim_end_matches("px").parse::<i64>().ok()).unwrap_or(if across { 400 } else { 600 });
+                    let px = if first == "up" || first == "left" { -px } else { px };
+                    if across { Cmd::ScrollBy(px, 0) } else { Cmd::ScrollBy(0, px) }
                 }
                 ("top", false) => Cmd::ScrollEdge(false),
                 ("bottom", false) => Cmd::ScrollEdge(true),
@@ -560,6 +712,29 @@ fn parse_line(l: &str) -> Result<Cmd> {
             need(1)?;
             if t.len() == 1 && t[0].s.eq_ignore_ascii_case("off") { Cmd::Spotlight(None) } else { Cmd::Spotlight(Some(target(&t)?)) }
         }
+        "zoom" => {
+            need(1)?;
+            if t.len() == 1 && !t[0].quoted && matches!(t[0].s.to_lowercase().as_str(), "off" | "out" | "reset") {
+                Cmd::Zoom(None, None)
+            } else {
+                // `zoom T 2x` (or 1.8): how close; default 1.6
+                let mut tt = t.clone();
+                let mut level = None;
+                if tt.len() > 1 && !tt.last().unwrap().quoted {
+                    let s = tt.last().unwrap().s.to_lowercase();
+                    let num = s.strip_suffix('x').or(if s.contains('.') { Some(s.as_str()) } else { None }).and_then(|v| v.parse::<f64>().ok());
+                    if let Some(v) = num {
+                        if !(1.0..=4.0).contains(&v) {
+                            bail!("zoom level must be between 1x and 4x");
+                        }
+                        level = Some(v);
+                        tt.pop();
+                    }
+                }
+                Cmd::Zoom(Some(target(&tt)?), level)
+            }
+        }
+        "pan" => Cmd::Pan(target(&t)?),
         "expect" | "assert" | "verify" => Cmd::Expect(parse_expect(&t)?),
         "shot" | "screenshot" => Cmd::Shot(t.first().map(|x| x.s.clone()).unwrap_or_else(|| "shot".into())),
         other => bail!("unknown command '{other}'"),
@@ -633,6 +808,71 @@ mod tests {
             _ => panic!(),
         }
     }
+    #[test]
+    fn tag_selectors_are_css_and_plain_words_stay_text() {
+        let kind = |s: &str| match &parse(&format!("click {s}")).unwrap().steps[0].cmd {
+            Cmd::Click(t) => t.kind,
+            _ => panic!(),
+        };
+        for s in ["tr.dg-row", "a.link", "tbody tr", "table tbody tr", "input#q", "my-grid.big"] {
+            assert_eq!(kind(s), "auto", "{s}");
+        }
+        for s in ["select", "Save changes", "v2.0", "Mr.Smith", "fig.1 results"] {
+            assert_eq!(kind(s), "text", "{s}");
+        }
+        assert_eq!(kind("#save"), "sel");
+        assert_eq!(kind("ul > li.active"), "sel");
+        assert_eq!(kind("button.primary"), "auto");
+        assert_eq!(kind("button \"Save\""), "role");
+    }
+
+    #[test]
+    fn new_steps_and_settings() {
+        let s = parse(
+            "@speed 1.1\n@model fast-gpu\n@deny /\\d{3}-\\d{2}-\\d{4}/\n@init setup.js\ngoto x\nsay& Click {Closed} to {see} them\nscroll right 900\n\
+             title 2.5s Welcome | Intro\nzoom \"Settings\" 2x\nzoom #grid 1.5\nzoom off\npan .card\n@speed 1.3\n@style calm\nsay Faster.\n@speed default\n@style off\nsay Back.",
+        )
+        .unwrap();
+        assert_eq!(s.settings.speed, 1.1); // before the first step: the whole script
+        assert_eq!(s.settings.model.as_deref(), Some("fast-gpu"));
+        assert_eq!(s.settings.deny, vec!["\\d{3}-\\d{2}-\\d{4}"]);
+        assert_eq!(s.settings.init, vec!["setup.js"]);
+        match &s.steps[1].cmd {
+            Cmd::Say { text, wait, marks, .. } => {
+                assert_eq!(text, "Click Closed to see them");
+                assert!(!wait);
+                assert_eq!(marks.len(), 2);
+                assert!((marks[0] - 6.0 / 24.0).abs() < 1e-9);
+            }
+            _ => panic!(),
+        }
+        assert!(matches!(s.steps[2].cmd, Cmd::ScrollBy(900, 0)));
+        assert!(matches!(&s.steps[3].cmd, Cmd::Title(Some((h, p)), Some(2500)) if h == "Welcome" && p == "Intro"));
+        assert!(matches!(&s.steps[4].cmd, Cmd::Zoom(Some(t), Some(l)) if t.q == "Settings" && *l == 2.0));
+        assert!(matches!(&s.steps[5].cmd, Cmd::Zoom(Some(t), Some(l)) if t.q == "#grid" && *l == 1.5));
+        assert!(matches!(&s.steps[6].cmd, Cmd::Zoom(None, None)));
+        assert!(matches!(&s.steps[7].cmd, Cmd::Pan(t) if t.q == ".card"));
+        match (&s.steps[8].cmd, &s.steps[9].cmd) {
+            (Cmd::Say { tone: a, .. }, Cmd::Say { tone: b, .. }) => {
+                assert_eq!((a.speed, a.style.as_deref()), (Some(1.3), Some("calm")));
+                assert_eq!((b.speed, b.style.as_deref()), (None, Some("")));
+            }
+            _ => panic!(),
+        }
+        // a title starting with a number is not a duration
+        assert!(matches!(&parse("title 2024 Results").unwrap().steps[0].cmd, Cmd::Title(Some((h, _)), None) if h == "2024 Results"));
+        assert!(parse("say Click {here}").err().unwrap().to_string().contains("say&"));
+    }
+
+    #[test]
+    fn env_in_code_only_takes_set_upper_case_names() {
+        // SAFETY: tests in this module don't read this variable from other threads
+        unsafe { std::env::set_var("REELSCRIPT_TEST_TOKEN", "abc") };
+        assert_eq!(expand_env_in_code("document.cookie='t=${REELSCRIPT_TEST_TOKEN}'"), "document.cookie='t=abc'");
+        assert_eq!(expand_env_in_code("`${count} of ${REELSCRIPT_NOT_SET}`"), "`${count} of ${REELSCRIPT_NOT_SET}`");
+        assert!(matches!(&parse("js x='${REELSCRIPT_TEST_TOKEN}'").unwrap().steps[0].cmd, Cmd::Js(c) if c == "x='abc'"));
+    }
+
     #[test]
     fn reports_line_errors() {
         let e = parse("goto x\nfrobnicate y").err().unwrap().to_string();

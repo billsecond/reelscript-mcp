@@ -1,0 +1,8 @@
+# Fails on purpose: the page shows a number that matches @deny, so the render stops and no video is kept.
+@mode test
+@voice none
+@deny \b\d{3}-\d{2}-\d{4}\b
+
+goto stage/stage.html
+click "Show customer"
+wait 1s
