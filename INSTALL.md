@@ -1,8 +1,10 @@
 # Installing ReelScript
 
+> **For the agent, before anything else:** never open, print, copy or edit a voice service's key file (a `.txt` or `.env` holding an address and a key), even to check or fix it. Pass its path to `reelscript-mcp voice`, which reads it and explains any problem, such as a typo in the address. If something in the file needs fixing, tell the user what to change and let them do it.
+
 These steps are written for an AI agent such as Claude Code to follow, but they work by hand too. To have Claude do it all, paste the prompt from the [README](README.md#let-claude-install-it).
 
-**For the agent:** work through the steps in order. Check first and install only what is missing. Tell the user what you are about to install, and respect any permission prompt or refusal. If a step fails, show the error and fix that before moving on. Do steps 1 to 5 before mentioning voices.
+**For the agent:** work through the steps in order. Check first and install only what is missing. Tell the user what you are about to install, and respect any permission prompt or refusal. If a step fails, show the error and fix that before moving on. Do steps 1 to 6 before offering other voices.
 
 ## 1. Check what is already there
 
@@ -43,7 +45,15 @@ This takes a few minutes. The program ends up in `.cargo/bin` in the user's home
 
 If it says *Access is denied*, an older ReelScript is in use: ask the user to close other Claude sessions, then run it again. If Windows reports `LNK1104`, set a short build folder first: `$env:CARGO_TARGET_DIR = "C:\t"`.
 
-## 4. Connect it to Claude
+## 4. Install the narrator voice
+
+```powershell
+reelscript-mcp install-kokoro
+```
+
+This downloads Kokoro (about 370 MB, free, from the sherpa-onnx project on GitHub) into `.reelscript/kokoro` in the user's home folder, and checks each file against its published checksum. Its `af_heart` voice, a natural American-English woman's voice that runs offline, then narrates every video. Tell the user about the download first. It takes under a minute on a fast connection. If it fails, carry on: videos then use the computer's built-in voice until it is run again.
+
+## 5. Connect it to Claude
 
 Use the program's **full path**, so it works whatever the PATH is. For Claude Code, for all projects:
 
@@ -63,7 +73,9 @@ If the `claude` command isn't available (for example, only the desktop app is in
 }
 ```
 
-## 5. Prove it works
+Claude Code may show the server as connected straight away, but **a session that is already open, including this one, doesn't load its tools**. Use the command line for the next step.
+
+## 6. Prove it works
 
 Save this as `hello.reel` in a temporary folder:
 
@@ -79,18 +91,19 @@ Then record it, using the full path to the program if needed:
 reelscript-mcp render hello.reel --out hello.mp4
 ```
 
-Success is a line starting with `✓ video:`. Give the user a link to the video.
+Success is a line starting with `✓ video:`, and the report names the voice (`kokoro:af_heart` when step 4 worked). Give the user a link to the video.
 
 Then tell the user to **start a new Claude session**, because a session that is already open doesn't load the new tools. After that they can just ask, for example: *"Make a one-minute training video showing how to search Wikipedia."*
 
-## 6. Offer a better voice
+## 7. Offer another voice
 
-Narration uses the computer's built-in voice until the user chooses another. Ask whether they want to add one now:
+Narration uses Kokoro's `af_heart` until the user chooses another. Ask whether they want a different one:
 
-| They have | Run |
+| They want | Run |
 |---|---|
-| A Piper voice (`.onnx` with its `.onnx.json` beside it) | `reelscript-mcp voice "PATH\voice.onnx"`, adding `--piper "PATH\piper.exe"` if Piper isn't on the PATH |
-| A speech service, with its address and key in a text file | `reelscript-mcp voice "PATH\key.txt"` |
-| Nothing yet | Leave it. They can ask Claude to change the voice at any time |
+| Another Kokoro voice, such as a man's | `reelscript-mcp voice am_michael` (`reelscript-mcp voices` lists all 28) |
+| Their own Piper voice (`.onnx` with its `.onnx.json` beside it) | `reelscript-mcp voice "PATH\voice.onnx"`, adding `--piper "PATH\piper.exe"` if Piper isn't on the PATH |
+| A speech service whose address and key are in a text file | `reelscript-mcp voice "PATH\key.txt"` |
+| To keep `af_heart` | Leave it. They can ask Claude to change the voice at any time |
 
 **For the agent:** pass the path of a key file to the command. Don't open the file, print the key, or copy it anywhere.

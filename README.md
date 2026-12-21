@@ -38,7 +38,7 @@ The tool definitions cost about 1,300 tokens and double as the full script refer
 
 Most recorders request MP3 from a TTS API and then re-encode it to AAC, which compresses the audio twice. ReelScript keeps the audio lossless until the single final encode:
 
-1. **Uncompressed sources only.** OpenAI is asked for `wav`, ElevenLabs for raw `pcm_44100`, and system voices write PCM WAV. MP3 is never used.
+1. **Uncompressed sources only.** OpenAI is asked for `wav`, ElevenLabs for raw `pcm_44100`, and Kokoro, Piper and system voices write PCM WAV. MP3 is never used.
 2. **One high-quality resample** to 48 kHz, using SoX VHQ (`libsoxr`, precision 28) when ffmpeg has it, then held as 32-bit float.
 3. **Silence trimming** of TTS padding, so narration lands tight against the action.
 4. **A sample-accurate mix** in memory. Each narration clip, click and keystroke is placed at the exact sample where it happened on the recording clock, with no mixing drift and no `amix` gain games.
@@ -106,7 +106,13 @@ claude mcp add --scope user reelscript -- reelscript-mcp
 
 ## Changing the voice
 
-No voice is included. Until you choose one, ReelScript uses your computer's built-in voice (or OpenAI or ElevenLabs if their key is set), so it works straight away. Add your own voice, or any other, at any time.
+The default narrator is **Kokoro's `af_heart`**, a natural American-English woman's voice that is free and runs offline. It needs a one-time download of about 370 MB, which the guided install does for you:
+
+```powershell
+reelscript-mcp install-kokoro
+```
+
+Until Kokoro is installed, ReelScript uses your computer's built-in voice (or OpenAI or ElevenLabs if their key is set), so it works straight away. Kokoro has 28 English voices: `af_heart`, `af_bella`, `am_michael`, `bf_emma`, `bm_george` and more (`a` = American, `b` = British, `f` = woman, `m` = man). `reelscript-mcp voices` lists them all. Choose one by name, such as `reelscript-mcp voice michael`, or add your own voice at any time.
 
 Tell the agent, e.g. *"Use C:\voices\my-voice.onnx for my videos"*, or use the command line:
 
@@ -146,7 +152,7 @@ A script that names its own `@voice openai:…` keeps it. `@voice auto` follows 
 | Setting | Default | Notes |
 |---|---|---|
 | `@mode` | `demo` | `training`: captions on, slower pace, longer pauses. `test`: fast, pass/fail toasts, no UI sounds. |
-| `@voice` | `auto` | `openai[:coral]`, `elevenlabs[:id or name]`, `piper[:name or file.onnx]`, `service[:name]`, `system[:name]`, `command`, `none` (captions only). `auto` uses the voice chosen with `set_voice`, then `REELSCRIPT_PIPER_VOICE`, then ElevenLabs, then OpenAI, then a command, then the system voice. |
+| `@voice` | `auto` | `kokoro[:af_heart]`, `openai[:coral]`, `elevenlabs[:id or name]`, `piper[:name or file.onnx]`, `service[:name]`, `system[:name]`, `command`, `none` (captions only). `auto` uses the voice chosen with `set_voice`, then `REELSCRIPT_PIPER_VOICE`, then Kokoro's `af_heart` if it is installed, then ElevenLabs, then OpenAI, then a command, then the system voice. |
 | `@style` | | Tone direction for OpenAI voices, e.g. `Warm, upbeat product trainer`, or a mood for a voice service. |
 | `@speed` | `1` | Speaking rate. |
 | `@viewport` / `@scale` | `1280x720` / `1.5` | Output = viewport × scale. |
@@ -214,6 +220,7 @@ reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 | `ELEVENLABS_API_KEY`, `REELSCRIPT_ELEVENLABS_MODEL` (`eleven_multilingual_v2`), `REELSCRIPT_ELEVENLABS_VOICE`, `REELSCRIPT_ELEVENLABS_RATE` (`44100`; `48000` on plans that allow it) | ElevenLabs TTS |
 | `REELSCRIPT_PIPER_VOICE` | A [Piper](https://github.com/OHF-Voice/piper1-gpl) voice: the `.onnx` file (its `.onnx.json` must sit beside it), or a folder of voices. Runs offline on the CPU, so narration never leaves the machine. Used as the default narrator until one is chosen with `set_voice`. |
 | `REELSCRIPT_PIPER` | The Piper program, if `piper` is not on PATH. Piper runs as a separate program and is not bundled. |
+| `REELSCRIPT_KOKORO` | Where Kokoro is installed (default `~/.reelscript/kokoro`). |
 | `REELSCRIPT_TTS_COMMAND` | Any other local engine, as a command line. Placeholders: `{text_file}`, `{out}`, `{voice}`. |
 | `REELSCRIPT_HOME` | Settings folder (default `~/.reelscript`). |
 | `REELSCRIPT_OUTPUT_DIR` | Default output folder (default `~/Videos/ReelScript`). |
@@ -231,5 +238,16 @@ reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 ## License
 
 MIT. ffmpeg is used as an external program and isn't bundled, so the binary stays MIT-only.
+
+Kokoro is downloaded by `install-kokoro`, not bundled, and runs as a separate program:
+
+| Part | License |
+|---|---|
+| [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) model and voices | Apache-2.0 |
+| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 1.13.8, the program that runs it | Apache-2.0 |
+| [onnxruntime](https://github.com/microsoft/onnxruntime), included with sherpa-onnx | MIT |
+| [espeak-ng](https://github.com/espeak-ng/espeak-ng), built into sherpa-onnx 1.x to pronounce words missing from Kokoro's dictionary | GPL-3.0 |
+
+sherpa-onnx is held at 1.13.8 because version 2 stopped using espeak-ng and silently skips any word missing from Kokoro's dictionary, such as product names and numbers. Every download is checked against the SHA-256 checksum GitHub published for it.
 
 Only use a voice you have permission to use.
