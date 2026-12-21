@@ -9,8 +9,13 @@
     *{box-sizing:border-box}
     #cur{position:fixed;left:0;top:0;width:30px;height:30px;transform:translate(-100px,-100px);filter:drop-shadow(0 2px 3px rgba(0,0,0,.35));will-change:transform;z-index:9}
     #cur.off{display:none}
-    .rip{position:fixed;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;border:3px solid rgba(59,130,246,.95);background:rgba(59,130,246,.25);animation:rip .55s ease-out forwards;z-index:8}
-    @keyframes rip{from{transform:scale(.6);opacity:1}to{transform:scale(3.4);opacity:0}}
+    #cur svg{transform-origin:3px 2px;transition:transform .12s ease-out}
+    #cur.down svg{transform:scale(.78)}
+    .rip{position:fixed;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;border:4px solid rgba(59,130,246,.95);background:rgba(59,130,246,.22);box-shadow:0 0 0 2px rgba(255,255,255,.75);animation:rip .9s cubic-bezier(.2,.7,.3,1) forwards;z-index:8}
+    .rip.two{background:none;box-shadow:none;border-width:3px;animation-delay:.14s;opacity:0}
+    .dot{position:fixed;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:rgba(59,130,246,.95);box-shadow:0 0 0 3px rgba(255,255,255,.8);animation:dot .7s ease-out forwards;z-index:8}
+    @keyframes rip{0%{transform:scale(.5);opacity:1}100%{transform:scale(3.2);opacity:0}}
+    @keyframes dot{0%,45%{opacity:1}100%{opacity:0}}
     #cap{position:fixed;left:50%;bottom:5.5%;transform:translateX(-50%);max-width:82%;text-align:center;opacity:0;transition:opacity .18s;z-index:7}
     #cap.on{opacity:1}
     #cap span{display:inline-block;background:rgba(10,10,12,.82);color:#fff;font:600 24px/1.38 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:9px 18px;border-radius:10px;white-space:pre-line}
@@ -39,7 +44,7 @@
   `;
 
   const S = { x: -100, y: -100, cursor: true };
-  let host = null, root = null;
+  let host = null, root = null, layered = -1;
   const el = {};
   const timers = {};
 
@@ -49,15 +54,35 @@
     if (!parent) return false;
     host = document.createElement('reelscript-overlay');
     host.setAttribute('style', 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;display:block;');
+    // A popover sits in the top layer, so dialogs and popovers the page opens can't cover captions or the cursor.
+    if ('showPopover' in host) host.setAttribute('popover', 'manual');
     root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `<style>${CSS}</style><div id="spot"></div><div id="hl"></div><div id="note"></div>` +
       `<div id="title"><div><div class="bar"></div><h1></h1><p></p></div></div><div id="chap"><i></i><b></b></div>` +
       `<div id="toast"></div><div id="cap"><span></span></div><div id="cur">${CURSOR_SVG}</div>`;
     parent.appendChild(host);
     for (const id of ['spot', 'hl', 'note', 'title', 'chap', 'toast', 'cap', 'cur']) el[id] = root.getElementById(id);
+    layered = -1; raise();
     placeCursor();
     return true;
   }
+  // The page's open dialogs and popovers (the top layer), not counting the overlay.
+  function topLayer() {
+    let open = [];
+    try { open = [...document.querySelectorAll('dialog[open], :popover-open')]; } catch (e) { open = [...document.querySelectorAll('dialog[open]')]; }
+    return open.filter(n => n !== host && (n.tagName !== 'DIALOG' || n.matches(':modal') || n.matches(':popover-open')));
+  }
+  // Whatever opened last is drawn on top, so step back in front of it when that changes.
+  function raise() {
+    if (!host || !host.isConnected || !host.showPopover) return;
+    const n = topLayer().length;
+    if (n === layered && host.matches(':popover-open')) return;
+    layered = n;
+    try { if (host.matches(':popover-open')) host.hidePopover(); host.showPopover(); } catch (e) { }
+  }
+  const reRaise = () => queueMicrotask(() => { raise(); cam.apply(); });
+  document.addEventListener('toggle', reRaise, true);
+  new MutationObserver(reRaise).observe(document, { subtree: true, attributes: true, attributeFilter: ['open'] });
   function placeCursor() {
     if (!el.cur) return;
     el.cur.style.transform = `translate(${S.x - 3}px,${S.y - 2}px)`;
@@ -166,6 +191,7 @@
     const out = []; for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
     return out;
   }
+  function css(s) { try { return deepAll(s); } catch (e) { return []; } }
   function resolve(t) {
     const q = norm(t.q);
     let tiers;
@@ -173,6 +199,9 @@
       const s = t.q.trim();
       const all = (s.startsWith('/') || s.startsWith('(')) ? byXPath(s) : deepAll(s);
       tiers = [all.filter(visible)];
+    } else if (t.kind === 'auto') {
+      // `tr.dg-row` is CSS; `main menu` could be text
+      return resolve({ ...t, kind: 'sel' }) || resolve({ ...t, kind: 'text' });
     } else if (t.kind === 'role') {
       const role = t.role.toLowerCase();
       const cands = deepAll(INTERACTIVE + ',h1,h2,h3,h4,h5,h6,img,[aria-label]').filter(n => roleOf(n) === role && visible(n));
@@ -184,6 +213,7 @@
         textMatches(q, true).map(clickableAncestor),
         ctl.filter(n => roleOf(n) !== 'label' && norm(nameOf(n)).includes(q)),
         textMatches(q, false).map(clickableAncestor),
+        css(t.q.trim()).filter(visible), // a selector written without css=
       ];
     }
     for (const tier of tiers) {
@@ -212,10 +242,128 @@
     return (2 * inter) / (A.size + B.size || 1);
   }
 
+  // ---------- camera ----------
+  // Zooms by scaling the page around a point. Dialogs and popovers live in the top layer, which a
+  // transform on the page doesn't reach, so they get the same scale. The CSS `scale` and `translate`
+  // properties are used so the page's own `transform`s still apply.
+  const cam = (() => {
+    let s = 1, tx = 0, ty = 0; // now: viewport point p is drawn at (tx + s·p)
+    let from = null, goal = null, t0 = 0, dur = 0, raf = 0, held = false;
+    const touched = new Set();
+    const DRIFT = 0.04, DRIFT_MS = 12000; // a slow push-in after arriving, so the picture never sits still
+    const clampT = (sc, t, size) => Math.min(0, Math.max(size * (1 - sc), t)); // never show past the page's edge
+    function place(n, sc, x, y) {
+      n.style.removeProperty('scale');
+      n.style.removeProperty('translate');
+      if (sc === 1 && x === 0 && y === 0) { touched.delete(n); return; }
+      const cs = getComputedStyle(n);
+      const [ox, oy] = cs.transformOrigin.split(' ').map(parseFloat);
+      const m = cs.transform && cs.transform !== 'none' ? new DOMMatrix(cs.transform) : new DOMMatrix();
+      const b = n.getBoundingClientRect();
+      // the origin's place before the element's own transform (which moves the corner to o + M(-o))
+      const Ox = b.left - (m.e + ox - m.a * ox) + ox, Oy = b.top - (m.f + oy - m.d * oy) + oy;
+      n.style.setProperty('scale', String(sc));
+      n.style.setProperty('translate', `${x + (sc - 1) * Ox}px ${y + (sc - 1) * Oy}px`);
+      touched.add(n);
+    }
+    function apply() {
+      const nodes = [document.documentElement, ...topLayer()];
+      for (const n of [...touched]) if (!nodes.includes(n) || (s === 1 && tx === 0 && ty === 0)) place(n, 1, 0, 0);
+      if (s === 1 && tx === 0 && ty === 0) return;
+      for (const n of nodes) place(n, s, tx, ty);
+    }
+    const view = () => ({ s, vx: (innerWidth / 2 - tx) / s, vy: (innerHeight / 2 - ty) / s });
+    function step() {
+      raf = 0;
+      if (!goal) return;
+      const now = performance.now();
+      const k = dur > 0 ? Math.min(1, (now - t0) / dur) : 1, e = ease(k);
+      let sc = from.s * Math.pow(goal.s / from.s, e);
+      const vx = from.vx + (goal.vx - from.vx) * e, vy = from.vy + (goal.vy - from.vy) * e;
+      if (k < 1) raf = requestAnimationFrame(step);
+      else if (goal.s > 1 && !held) {
+        const d = Math.min(1, (now - t0 - dur) / DRIFT_MS);
+        sc = goal.s * (1 + DRIFT * d * (2 - d));
+        if (d < 1) raf = requestAnimationFrame(step);
+      }
+      s = sc;
+      tx = sc === 1 ? 0 : clampT(sc, innerWidth / 2 - sc * vx, innerWidth);
+      ty = sc === 1 ? 0 : clampT(sc, innerHeight / 2 - sc * vy, innerHeight);
+      apply();
+    }
+    addEventListener('scroll', () => { if (touched.size) apply(); }, { capture: true, passive: true });
+    return {
+      apply,
+      level: () => (goal ? goal.s : s),
+      // stop the push-in, so a highlight or note drawn now stays on its element
+      hold() { held = true; if (raf && goal && performance.now() - t0 >= dur) { cancelAnimationFrame(raf); raf = 0; } },
+      to(r, level, ms) {
+        held = false;
+        if (raf) cancelAnimationFrame(raf);
+        from = view();
+        if (!r) goal = { s: 1, vx: innerWidth / 2, vy: innerHeight / 2 };
+        else {
+          // r is where the element is drawn now; undo the current zoom to find it on the page
+          const w = r.w / s, h = r.h / s, cx = (r.x + r.w / 2 - tx) / s, cy = (r.y + r.h / 2 - ty) / s;
+          let lv = level || (goal && goal.s > 1 ? goal.s : 1.6);
+          lv = Math.max(1, Math.min(lv, (innerWidth * 0.92) / Math.max(w, 1), (innerHeight * 0.88) / Math.max(h, 1))); // keep it all in the picture
+          goal = { s: lv, vx: cx, vy: cy };
+        }
+        t0 = performance.now(); dur = Math.max(0, ms || 0);
+        step();
+        return { level: goal.s, ms: dur };
+      },
+    };
+  })();
+
+  // ---------- privacy guard ----------
+  // Remembers the first @deny pattern that ever matched text on screen, checked before each frame is drawn.
+  const guard = (() => {
+    let pats = [], key = '', hit = null, pending = false, obs = null;
+    function text() {
+      let t = (document.body && document.body.innerText) || '';
+      for (const n of document.querySelectorAll('input,textarea,select')) {
+        if (n.type === 'hidden' || !visible(n)) continue;
+        const v = n.tagName === 'SELECT' ? (n.selectedOptions[0] || {}).text : n.value;
+        if (v) t += '\n' + v;
+      }
+      return t;
+    }
+    function check() {
+      pending = false;
+      if (!pats.length || hit) return;
+      const t = text();
+      for (const p of pats) if (p.re.test(t)) { hit = p.src; return; }
+    }
+    const soon = () => { if (!pending) { pending = true; requestAnimationFrame(check); } };
+    return {
+      get hit() { return hit; },
+      check,
+      set(list) {
+        const k = JSON.stringify(list);
+        if (k !== key) { key = k; pats = list.map(src => ({ src, re: new RegExp(src, 'i') })); }
+        if (!obs && pats.length) {
+          obs = new MutationObserver(soon);
+          obs.observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden', 'value'] });
+          document.addEventListener('input', soon, true);
+          document.addEventListener('change', soon, true);
+        }
+        check();
+        return hit;
+      },
+    };
+  })();
+
   // ---------- public API ----------
   const api = {
     mount,
-    sync(x, y, cursor) { S.x = x; S.y = y; S.cursor = cursor; mount(); placeCursor(); return true; },
+    sync(x, y, cursor) { S.x = x; S.y = y; S.cursor = cursor; mount(); raise(); placeCursor(); return true; },
+    // camera: zoom onto a rect (viewport px, as find() gives it) or back out with null
+    camera(r, level, ms) { return cam.to(r, level, ms); },
+    cameraLevel() { return cam.level(); },
+    // privacy guard: remember the first pattern that ever matched visible text
+    guard(list) { return guard.set(list); },
+    guardHit() { guard.check(); return guard.hit; },
     async moveTo(x, y, ms) {
       mount();
       const x0 = S.x < -50 ? innerWidth * 0.55 : S.x, y0 = S.y < -50 ? innerHeight * 0.62 : S.y;
@@ -234,11 +382,15 @@
       }
       return true;
     },
+    // a press of the cursor, a dot, and two rings, easy to see at 1080p
     ripple(x, y) {
       mount();
-      const d = document.createElement('div');
-      d.className = 'rip'; d.style.left = x + 'px'; d.style.top = y + 'px';
-      root.appendChild(d); setTimeout(() => d.remove(), 700);
+      for (const c of ['rip', 'rip two', 'dot']) {
+        const d = document.createElement('div');
+        d.className = c; d.style.left = x + 'px'; d.style.top = y + 'px';
+        root.appendChild(d); setTimeout(() => d.remove(), 1200);
+      }
+      cam.hold(); el.cur.classList.add('down'); later('down', 170, () => el.cur.classList.remove('down'));
       return true;
     },
     caption(text) {
@@ -247,12 +399,14 @@
       else el.cap.classList.remove('on');
       return true;
     },
-    title(h, p) {
+    title(h, p, ms) {
       mount();
+      clearTimeout(timers.title);
       if (h == null) { el.title.classList.remove('on'); return true; }
       el.title.querySelector('h1').textContent = h;
       el.title.querySelector('p').textContent = p || '';
       el.title.classList.add('on');
+      if (ms > 0) later('title', ms, () => el.title.classList.remove('on'));
       return true;
     },
     chapter(text, ms) {
@@ -269,19 +423,19 @@
       return true;
     },
     spot(r) {
-      mount();
+      mount(); cam.hold();
       if (!r) { el.spot.classList.remove('on'); return true; }
       box(el.spot, pad(r, 10)); el.spot.classList.add('on');
       return true;
     },
     hl(r, ms) {
-      mount();
+      mount(); cam.hold();
       box(el.hl, pad(r, 6)); el.hl.classList.add('on');
       later('hl', ms, () => el.hl.classList.remove('on'));
       return true;
     },
     note(r, text) {
-      mount();
+      mount(); cam.hold();
       if (!r) { el.note.classList.remove('on'); return true; }
       el.note.textContent = text;
       el.note.style.left = '0px'; el.note.style.top = '0px';

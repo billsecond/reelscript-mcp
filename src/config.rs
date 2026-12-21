@@ -30,6 +30,9 @@ pub struct Service {
     /// service's voice was improved makes fresh audio.
     #[serde(default)]
     pub chosen: u64,
+    /// The service's model to use, when not the one in the key file (`reelscript-mcp voice --model NAME`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 pub fn dir() -> PathBuf {
@@ -73,7 +76,7 @@ mod tests {
     fn saves_and_loads() {
         let p = std::env::temp_dir().join(format!("reelscript-config-{}", std::process::id())).join("config.json");
         assert_eq!(Config::load_from(&p).unwrap(), Config::default());
-        let c = Config { voice: Some("openai:nova".into()), piper: None, voice_folders: vec!["voices".into()], service: Some(Service { file: "key.txt".into(), chosen: 7 }) };
+        let c = Config { voice: Some("openai:nova".into()), piper: None, voice_folders: vec!["voices".into()], service: Some(Service { file: "key.txt".into(), chosen: 7, model: Some("fast".into()) }) };
         c.save_to(&p).unwrap();
         c.save_to(&p).unwrap(); // replacing an existing file works too
         assert_eq!(Config::load_from(&p).unwrap(), c);

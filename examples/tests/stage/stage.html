@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- A test page with what made recordings hard: a task screen in a popover (the top layer), a grid that
+     loads late, a table wider than its box, a fixed header and a dark-mode style. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stage</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+  @media (prefers-color-scheme: dark) { body { background: #020617; color: #e2e8f0; } }
+  header { position: fixed; top: 0; left: 0; right: 0; height: 56px; display: flex; align-items: center; gap: 12px; padding: 0 24px; background: #1e3a8a; color: #fff; font-weight: 600; z-index: 5; }
+  main { padding: 84px 32px 40px; max-width: 900px; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid #94a3b8; background: #fff; color: #0f172a; cursor: pointer; }
+  table { border-collapse: collapse; background: #fff; color: #0f172a; }
+  td, th { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; white-space: nowrap; }
+  .wide { width: 640px; overflow-x: auto; border: 1px solid #cbd5e1; }
+  #tasks { width: 520px; padding: 24px; border: 0; border-radius: 14px; box-shadow: 0 24px 64px rgba(0,0,0,.35); }
+  #tasks::backdrop { background: rgba(15,23,42,.35); }
+</style>
+</head>
+<body>
+<header><span id="brand">Stage dashboard</span><span id="mode"></span></header>
+<main>
+  <h1>Tasks</h1>
+  <p>Open the task screen, or wait for the grid below to load.</p>
+  <button id="open" popovertarget="tasks">Open tasks</button>
+  <div id="tasks" popover>
+    <h2>Task screen</h2>
+    <p><button id="show-open">Open</button> <button id="show-closed">Closed</button></p>
+    <p id="out">Open tasks: 3</p>
+    <button popovertarget="tasks" popovertargetaction="hide">Done</button>
+  </div>
+
+  <h2>Grid</h2>
+  <table id="grid"><thead><tr><th>Task</th><th>Owner</th><th>Status</th></tr></thead><tbody></tbody></table>
+
+  <h2>Wide table</h2>
+  <div class="wide" id="wide"><table><tr id="cols"></tr></table></div>
+
+  <h2>Customer</h2>
+  <button id="reveal">Show customer</button>
+  <p id="customer"></p>
+  <div style="height: 1200px"></div>
+</main>
+<script>
+  document.getElementById('mode').textContent = matchMedia('(prefers-color-scheme: dark)').matches ? '(dark)' : '(light)';
+  const cols = document.getElementById('cols');
+  for (let i = 1; i <= 30; i++) cols.insertAdjacentHTML('beforeend', `<td>Column ${i}</td>`);
+  document.getElementById('show-closed').onclick = () => (document.getElementById('out').textContent = 'Closed tasks: 12');
+  document.getElementById('show-open').onclick = () => (document.getElementById('out').textContent = 'Open tasks: 3');
+  document.getElementById('reveal').onclick = () => (document.getElementById('customer').textContent = 'Customer SSN 123-45-6789');
+  // the grid arrives late, like a dashboard waiting on its data
+  setTimeout(() => {
+    const body = document.querySelector('#grid tbody');
+    for (const [t, o, s] of [['Order paper', 'Sam Lee', 'Open'], ['Call supplier', 'Ana Ruiz', 'Closed'], ['Plan week', 'Kim Ito', 'Open']])
+      body.insertAdjacentHTML('beforeend', `<tr class="dg-row"><td>${t}</td><td class="owner">${o}</td><td>${s}</td></tr>`);
+  }, 5000);
+</script>
+</body>
+</html>

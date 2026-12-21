@@ -6,6 +6,12 @@ use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::time::Duration;
 
+pub struct Catalog {
+    pub voices: Vec<String>,
+    pub default: Option<String>,
+    pub models: Vec<String>,
+}
+
 pub struct Access {
     /// e.g. `http://localhost:8000/v1`
     pub base: String,
@@ -94,17 +100,38 @@ impl Access {
 
     /// Voice names and the service's default, or None when the service has no such list.
     pub async fn voices(&self) -> Result<Option<(Vec<String>, Option<String>)>> {
+        Ok(self.catalog().await?.map(|c| (c.voices, c.default)))
+    }
+
+    /// What `/audio/voices` lists: voices, the default voice, and models when the service names them.
+    pub async fn catalog(&self) -> Result<Option<Catalog>> {
         let r = self.client()?.get(format!("{}/audio/voices", self.base)).bearer_auth(&self.key).timeout(Duration::from_secs(10)).send().await;
         if r.as_ref().is_ok_and(|r| r.status().as_u16() == 404) {
             return Ok(None);
         }
         let v: serde_json::Value = self.checked(r).await?.json().await?;
-        let names = v["voices"].as_array().into_iter().flatten().filter_map(|x| x.as_str().or_else(|| x["id"].as_str()).or_else(|| x["name"].as_str()).map(String::from)).collect();
-        Ok(Some((names, v["default"].as_str().map(String::from))))
+        let names = |k: &str| -> Vec<String> {
+            v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().or_else(|| x["id"].as_str()).or_else(|| x["name"].as_str()).map(String::from)).collect()
+        };
+        let mut models = names("models");
+        if models.is_empty() {
+            models = self.models().await.unwrap_or_default();
+        }
+        Ok(Some(Catalog { voices: names("voices"), default: v["default"].as_str().map(String::from), models }))
+    }
+
+    /// The OpenAI-style model list (`GET /models`), if the service has one.
+    async fn models(&self) -> Result<Vec<String>> {
+        let r = self.client()?.get(format!("{}/models", self.base)).bearer_auth(&self.key).timeout(Duration::from_secs(10)).send().await?;
+        if !r.status().is_success() {
+            return Ok(vec![]);
+        }
+        let v: serde_json::Value = r.json().await?;
+        Ok(v["data"].as_array().or(v["models"].as_array()).into_iter().flatten().filter_map(|x| x.as_str().or_else(|| x["id"].as_str()).map(String::from)).collect())
     }
 
     /// Speech as an uncompressed WAV.
-    pub async fn speak(&self, text: &str, voice: &str, speed: f64, style: Option<&str>) -> Result<Vec<u8>> {
+    pub async fn speak(&self, text: &str, voice: &str, model: Option<&str>, speed: f64, style: Option<&str>) -> Result<Vec<u8>> {
         // Many services answer an unknown name with some other voice instead of an error.
         if let Some((names, _)) = self.voices().await?
             && !voice.is_empty()
@@ -113,7 +140,7 @@ impl Access {
         {
             bail!("the voice service has no voice '{voice}'. It has: {}", names.join(", "));
         }
-        let mut body = serde_json::json!({ "model": self.model.as_deref().unwrap_or("tts-1-hd"), "input": text, "response_format": "wav" });
+        let mut body = serde_json::json!({ "model": model.or(self.model.as_deref()).unwrap_or("tts-1-hd"), "input": text, "response_format": "wav" });
         if !voice.is_empty() {
             body["voice"] = voice.into();
         }

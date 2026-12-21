@@ -1,14 +1,15 @@
 //! ReelScript: narrated browser videos from a few lines of text.
 //!   reelscript-mcp                      run as an MCP server over stdio
 //!   reelscript-mcp render FILE [--out P] [--voice V] render a .reel script (CI friendly; exit 1 on failure)
-//!   reelscript-mcp check FILE           dry run
+//!   reelscript-mcp check FILE [--live]  dry run (--live really waits for the page, still without recording)
 //!   reelscript-mcp inspect URL          list targets on a page
 //!   reelscript-mcp voices               list narration voices
-//!   reelscript-mcp voice [FILE|NAME]    show or change the voice that narrates (FILE: .onnx, or a service's key .txt)
+//!   reelscript-mcp voice [FILE|NAME] [--model M]  show or change the voice that narrates (FILE: .onnx, or a service's key .txt)
 //!   reelscript-mcp install-kokoro       download the free Kokoro voices (af_heart becomes the default)
 
 mod audio;
 mod browser;
+mod cleanup;
 mod config;
 mod kokoro;
 mod media;
@@ -25,6 +26,7 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    cleanup::end_children_on_exit();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
@@ -52,9 +54,17 @@ async fn main() -> Result<()> {
                 out,
                 default_name: p.file_stem().map(|s| s.to_string_lossy().to_string()),
                 check_only: args[0] == "check",
+                live: args.iter().any(|a| a == "--live"),
                 voice: flag("--voice"),
             };
-            let report = runner::render(req, &|m: &str| eprintln!("· {m}")).await?;
+            // Ctrl+C: stop cleanly; dropping the render closes its browser
+            let report = tokio::select! {
+                r = runner::render(req, &|m: &str| eprintln!("· {m}")) => r?,
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("· stopped; no video was written");
+                    std::process::exit(130);
+                }
+            };
             println!("{}", report.summary());
             if !report.ok() {
                 std::process::exit(1);
@@ -71,8 +81,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("voice") => {
-            let msg = match args.get(1) {
-                Some(v) => tts::set_voice(v, flag("--piper").as_deref()).await?,
+            let model = flag("--model");
+            let msg = match args.get(1).filter(|a| !a.starts_with("--")) {
+                Some(v) => tts::set_voice(v, flag("--piper").as_deref(), model.as_deref()).await?,
+                None if model.is_some() => tts::set_voice("", None, model.as_deref()).await?,
                 None => tts::list_voices().await,
             };
             println!("{msg}");
