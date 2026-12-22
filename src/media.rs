@@ -261,12 +261,48 @@ pub async fn finalize(spec: FinalSpec<'_>) -> Result<Option<Loudness>> {
     if let Some(t) = spec.title {
         args.extend(["-metadata".into(), format!("title={t}")]);
     }
+    // named explicitly: the file is written as `NAME.mp4.part` and renamed once it is complete
+    let muxer = match spec.format {
+        "webm" => "webm",
+        "mkv" => "matroska",
+        _ => "mp4",
+    };
+    args.extend(["-f".into(), muxer.into()]);
     args.push(spec.out.to_string_lossy().into());
     if let (Some(mm), Some(mw)) = (master_map, spec.master_wav) {
         args.extend(["-map".into(), mm, "-c:a".into(), "pcm_s24le".into(), "-ar".into(), "48000".into(), mw.to_string_lossy().into()]);
     }
     let err = run(&args).await?;
     if spec.audio.is_some() && spec.loudness.is_some() { Ok(parse_loudnorm(&err).ok()) } else { Ok(None) }
+}
+
+/// Stretches of at least `min` seconds where the picture does not change, the same measure as
+/// `ffmpeg -vf freezedetect=n=0.0005:d=MIN`.
+pub async fn still_stretches(video: &Path, min: f64, duration: f64) -> Result<Vec<(f64, f64)>> {
+    let args: Vec<String> = ["-nostats", "-i", &video.to_string_lossy(), "-an", "-vf", &format!("freezedetect=n=0.0005:d={min}"), "-f", "null", "-"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let err = run(&args).await?;
+    Ok(parse_freezes(&err, duration))
+}
+
+fn parse_freezes(log: &str, duration: f64) -> Vec<(f64, f64)> {
+    let num = |line: &str, key: &str| line.split(key).nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<f64>().ok());
+    let mut out = vec![];
+    let mut start: Option<f64> = None;
+    for line in log.lines() {
+        if let Some(s) = num(line, "freeze_start:") {
+            start = Some(s);
+        } else if let (Some(e), Some(s)) = (num(line, "freeze_end:"), start) {
+            out.push((s, e));
+            start = None;
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, duration));
+    }
+    out
 }
 
 // ---------------- captions & chapters ----------------
@@ -371,4 +407,16 @@ pub fn write_chapters(path: &Path, chapters: &[(f64, String)], duration: f64) ->
     }
     std::fs::write(path, s)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freezes_are_read_from_the_log() {
+        let log = "[freezedetect @ 0x1] lavfi.freezedetect.freeze_start: 2.5\n[freezedetect @ 0x1] lavfi.freezedetect.freeze_duration: 3\n\
+                   [freezedetect @ 0x1] lavfi.freezedetect.freeze_end: 5.5\n[freezedetect @ 0x1] lavfi.freezedetect.freeze_start: 40\n";
+        assert_eq!(parse_freezes(log, 42.0), vec![(2.5, 5.5), (40.0, 42.0)]);
+    }
 }
