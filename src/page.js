@@ -21,6 +21,8 @@
     #cap span{display:inline-block;background:rgba(10,10,12,.82);color:#fff;font:600 24px/1.38 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:9px 18px;border-radius:10px;white-space:pre-line}
     #title{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 30% 20%,#1e293b,#0b1120 70%);opacity:0;transition:opacity .45s;z-index:6;text-align:center;padding:6%}
     #title.on{opacity:1}
+    #title.on>div{animation:breathe 9s linear infinite alternate}
+    @keyframes breathe{from{transform:scale(1)}to{transform:scale(1.045)}}
     #title.on ~ #cur{opacity:0}
     #title h1{margin:0 0 14px;color:#f8fafc;font:700 54px/1.15 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;letter-spacing:-.5px}
     #title p{margin:0;color:#94a3b8;font:500 26px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -246,11 +248,18 @@
   // Zooms by scaling the page around a point. Dialogs and popovers live in the top layer, which a
   // transform on the page doesn't reach, so they get the same scale. The CSS `scale` and `translate`
   // properties are used so the page's own `transform`s still apply.
+  // On top of what `zoom`/`pan` ask for, idle motion (`@motion`) keeps a very slow push-in and ease-back
+  // going around the cursor, so a static page never looks like a frozen picture. It pauses while the
+  // cursor travels and clicks, so clicks land where they were aimed.
   const cam = (() => {
-    let s = 1, tx = 0, ty = 0; // now: viewport point p is drawn at (tx + s·p)
-    let from = null, goal = null, t0 = 0, dur = 0, raf = 0, held = false;
+    let s = 1, tx = 0, ty = 0; // asked for: viewport point p is drawn at (tx + s·p)
+    let ds = 1, dx = 0, dy = 0; // drawn: that plus idle motion
+    let from = null, goal = null, t0 = 0, dur = 0, raf = 0, last = 0, drawnKey = '';
+    let asked = 1; // the level the last zoom asked for (idle motion adds a little on top)
+    let motion = false, y = 0, vel = 0, dir = 1, pauseUntil = 0, fx = -1, fy = -1;
+    const AMP = 0.03, V = 1 / 7, TURN = 0.8; // up to 3% closer, 7 s each way, 0.8 s to turn round
     const touched = new Set();
-    const DRIFT = 0.04, DRIFT_MS = 12000; // a slow push-in after arriving, so the picture never sits still
+    const pinned = new Map(); // overlay box → its rect on the page, so it stays on its element while the page moves
     const clampT = (sc, t, size) => Math.min(0, Math.max(size * (1 - sc), t)); // never show past the page's edge
     function place(n, sc, x, y) {
       n.style.removeProperty('scale');
@@ -266,52 +275,87 @@
       n.style.setProperty('translate', `${x + (sc - 1) * Ox}px ${y + (sc - 1) * Oy}px`);
       touched.add(n);
     }
-    function apply() {
+    function apply(force) {
+      // idle motion scales the asked-for picture about the focus point
+      const f = 1 + AMP * y;
+      const cx = fx < 0 ? innerWidth / 2 : fx, cy = fy < 0 ? innerHeight / 2 : fy;
+      ds = s * f;
+      dx = ds === 1 ? 0 : clampT(ds, cx - f * (cx - tx), innerWidth);
+      dy = ds === 1 ? 0 : clampT(ds, cy - f * (cy - ty), innerHeight);
       const nodes = [document.documentElement, ...topLayer()];
-      for (const n of [...touched]) if (!nodes.includes(n) || (s === 1 && tx === 0 && ty === 0)) place(n, 1, 0, 0);
-      if (s === 1 && tx === 0 && ty === 0) return;
-      for (const n of nodes) place(n, s, tx, ty);
+      const key = `${ds}|${dx}|${dy}|${nodes.length}`;
+      if (key === drawnKey && !force) return;
+      drawnKey = key;
+      for (const n of [...touched]) if (!nodes.includes(n) || (ds === 1 && dx === 0 && dy === 0)) place(n, 1, 0, 0);
+      if (!(ds === 1 && dx === 0 && dy === 0)) for (const n of nodes) place(n, ds, dx, dy);
+      for (const [node, p] of pinned) {
+        const r = { x: dx + ds * p.x, y: dy + ds * p.y, w: ds * p.w, h: ds * p.h };
+        if (p.sized) box(node, r); else { node.style.left = r.x + 'px'; node.style.top = r.y + 'px'; }
+      }
     }
     const view = () => ({ s, vx: (innerWidth / 2 - tx) / s, vy: (innerHeight / 2 - ty) / s });
-    function step() {
-      raf = 0;
-      if (!goal) return;
-      const now = performance.now();
-      const k = dur > 0 ? Math.min(1, (now - t0) / dur) : 1, e = ease(k);
-      let sc = from.s * Math.pow(goal.s / from.s, e);
-      const vx = from.vx + (goal.vx - from.vx) * e, vy = from.vy + (goal.vy - from.vy) * e;
-      if (k < 1) raf = requestAnimationFrame(step);
-      else if (goal.s > 1 && !held) {
-        const d = Math.min(1, (now - t0 - dur) / DRIFT_MS);
-        sc = goal.s * (1 + DRIFT * d * (2 - d));
-        if (d < 1) raf = requestAnimationFrame(step);
-      }
-      s = sc;
-      tx = sc === 1 ? 0 : clampT(sc, innerWidth / 2 - sc * vx, innerWidth);
-      ty = sc === 1 ? 0 : clampT(sc, innerHeight / 2 - sc * vy, innerHeight);
-      apply();
+    const moving = now => goal && now - t0 < dur;
+    function idle(now, dt) {
+      if (!motion || moving(now) || now < pauseUntil) { vel = 0; return; }
+      const want = dir * V, step = (2 * V / TURN) * dt;
+      vel = vel < want ? Math.min(want, vel + step) : Math.max(want, vel - step);
+      y = Math.max(0, Math.min(1, y + vel * dt));
+      if (dir > 0 && y >= 1 - V * TURN / 2) dir = -1;
+      else if (dir < 0 && y <= V * TURN / 2) dir = 1;
+      // the focus follows the cursor, slowly
+      const k = 1 - Math.exp(-dt / 1.5);
+      const gx = S.x < -50 ? innerWidth / 2 : S.x, gy = S.y < -50 ? innerHeight / 2 : S.y;
+      if (fx < 0) { fx = gx; fy = gy; }
+      fx += (gx - fx) * k; fy += (gy - fy) * k;
     }
-    addEventListener('scroll', () => { if (touched.size) apply(); }, { capture: true, passive: true });
+    function tick() {
+      raf = 0;
+      const now = performance.now();
+      const dt = Math.min(0.1, Math.max(0, (now - (last || now)) / 1000));
+      last = now;
+      if (goal) {
+        const k = dur > 0 ? Math.min(1, (now - t0) / dur) : 1, e = ease(k);
+        s = from.s * Math.pow(goal.s / from.s, e);
+        const vx = from.vx + (goal.vx - from.vx) * e, vy = from.vy + (goal.vy - from.vy) * e;
+        tx = s === 1 ? 0 : clampT(s, innerWidth / 2 - s * vx, innerWidth);
+        ty = s === 1 ? 0 : clampT(s, innerHeight / 2 - s * vy, innerHeight);
+        if (k >= 1) { s = goal.s; goal = null; }
+      }
+      idle(now, dt);
+      apply();
+      if (goal || motion) raf = requestAnimationFrame(tick);
+    }
+    const run = () => { if (!raf) { last = 0; raf = requestAnimationFrame(tick); } };
+    addEventListener('scroll', () => { if (touched.size || pinned.size) apply(true); }, { capture: true, passive: true });
     return {
-      apply,
-      level: () => (goal ? goal.s : s),
-      // stop the push-in, so a highlight or note drawn now stays on its element
-      hold() { held = true; if (raf && goal && performance.now() - t0 >= dur) { cancelAnimationFrame(raf); raf = 0; } },
+      apply: () => apply(true),
+      level: () => asked,
+      // keep the picture still for a moment (the cursor is travelling or clicking)
+      hold(ms = 1200) { pauseUntil = Math.max(pauseUntil, performance.now() + ms); },
+      motion(on) { if (on !== motion) { motion = !!on; if (motion) run(); } },
+      // an overlay box drawn at r (viewport px, as drawn now) that should stay on the page as it moves
+      pin(node, r, sized) {
+        if (!r) { pinned.delete(node); return; }
+        pinned.set(node, { x: (r.x - dx) / ds, y: (r.y - dy) / ds, w: r.w / ds, h: r.h / ds, sized });
+      },
       to(r, level, ms) {
-        held = false;
-        if (raf) cancelAnimationFrame(raf);
+        // start from what is drawn now, idle motion included, so nothing jumps
+        s = ds; tx = dx; ty = dy; y = 0; vel = 0; dir = 1;
         from = view();
         if (!r) goal = { s: 1, vx: innerWidth / 2, vy: innerHeight / 2 };
         else {
           // r is where the element is drawn now; undo the current zoom to find it on the page
           const w = r.w / s, h = r.h / s, cx = (r.x + r.w / 2 - tx) / s, cy = (r.y + r.h / 2 - ty) / s;
-          let lv = level || (goal && goal.s > 1 ? goal.s : 1.6);
+          let lv = level || (asked > 1 ? asked : 1.6);
           lv = Math.max(1, Math.min(lv, (innerWidth * 0.92) / Math.max(w, 1), (innerHeight * 0.88) / Math.max(h, 1))); // keep it all in the picture
           goal = { s: lv, vx: cx, vy: cy };
         }
         t0 = performance.now(); dur = Math.max(0, ms || 0);
-        step();
-        return { level: goal.s, ms: dur };
+        const lv = asked = goal.s;
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0; tick();
+        if (!raf && !motion && goal) run();
+        return { level: lv, ms: dur };
       },
     };
   })();
@@ -357,7 +401,7 @@
   // ---------- public API ----------
   const api = {
     mount,
-    sync(x, y, cursor) { S.x = x; S.y = y; S.cursor = cursor; mount(); raise(); placeCursor(); return true; },
+    sync(x, y, cursor, motion) { S.x = x; S.y = y; S.cursor = cursor; mount(); raise(); placeCursor(); cam.motion(motion); return true; },
     // camera: zoom onto a rect (viewport px, as find() gives it) or back out with null
     camera(r, level, ms) { return cam.to(r, level, ms); },
     cameraLevel() { return cam.level(); },
@@ -365,7 +409,7 @@
     guard(list) { return guard.set(list); },
     guardHit() { guard.check(); return guard.hit; },
     async moveTo(x, y, ms) {
-      mount();
+      mount(); cam.hold(ms + 900);
       const x0 = S.x < -50 ? innerWidth * 0.55 : S.x, y0 = S.y < -50 ? innerHeight * 0.62 : S.y;
       const dx = x - x0, dy = y - y0, dist = Math.hypot(dx, dy) || 1;
       // gentle arc: control point offset perpendicular to the path
@@ -423,20 +467,22 @@
       return true;
     },
     spot(r) {
-      mount(); cam.hold();
-      if (!r) { el.spot.classList.remove('on'); return true; }
-      box(el.spot, pad(r, 10)); el.spot.classList.add('on');
+      mount();
+      if (!r) { el.spot.classList.remove('on'); cam.pin(el.spot, null); return true; }
+      const p = pad(r, 10);
+      box(el.spot, p); cam.pin(el.spot, p, true); el.spot.classList.add('on');
       return true;
     },
     hl(r, ms) {
-      mount(); cam.hold();
-      box(el.hl, pad(r, 6)); el.hl.classList.add('on');
-      later('hl', ms, () => el.hl.classList.remove('on'));
+      mount();
+      const p = pad(r, 6);
+      box(el.hl, p); cam.pin(el.hl, p, true); el.hl.classList.add('on');
+      later('hl', ms, () => { el.hl.classList.remove('on'); cam.pin(el.hl, null); });
       return true;
     },
     note(r, text) {
-      mount(); cam.hold();
-      if (!r) { el.note.classList.remove('on'); return true; }
+      mount();
+      if (!r) { el.note.classList.remove('on'); cam.pin(el.note, null); return true; }
       el.note.textContent = text;
       el.note.style.left = '0px'; el.note.style.top = '0px';
       const nw = Math.min(380, el.note.offsetWidth || 380), nh = el.note.offsetHeight || 60;
@@ -444,6 +490,7 @@
       if (top + nh > innerHeight - 10) top = Math.max(10, r.y - nh - 14);
       const left = Math.max(10, Math.min(innerWidth - nw - 10, r.x + r.w / 2 - nw / 2));
       el.note.style.left = left + 'px'; el.note.style.top = top + 'px';
+      cam.pin(el.note, { x: left, y: top, w: 0, h: 0 }, false);
       el.note.classList.add('on');
       return true;
     },

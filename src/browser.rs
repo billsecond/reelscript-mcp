@@ -137,6 +137,11 @@ impl Tab {
         Ok(Tab { browser, page, handler, temp_profile })
     }
 
+    /// The throwaway profile folder this browser uses, if it has one.
+    pub fn temp_profile(&self) -> Option<&Path> {
+        self.temp_profile.as_deref()
+    }
+
     pub async fn close(mut self) {
         let _ = self.browser.close().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), self.browser.wait()).await;

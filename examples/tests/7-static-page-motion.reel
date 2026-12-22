@@ -1,0 +1,21 @@
+# A static page with long narration: idle motion keeps the picture moving, and the timeline records sync.
+#   reelscript-mcp render examples/tests/7-static-page-motion.reel --timeline
+# Add `@motion off` to compare: the summary then lists the stretches where the picture stands still.
+@voice kokoro
+@captions on
+@init stage/sample-names.js
+
+goto stage/stage.html
+title 2s Motion test | A page that never changes by itself
+say This page does not change on its own. While the narrator talks for a while, the picture keeps a very slow push-in and ease-back, so it never looks frozen.
+say& Now click {Open tasks}, and the camera stays still while the cursor travels and clicks.
+click "Open tasks"
+sync
+spotlight #tasks
+say A spotlight stays on its element while the page moves underneath it.
+spotlight off
+note "Done" "Close the task screen here"
+say A note stays attached to its button too.
+note off
+click "Done"
+say And at the end, a last long sentence on a static page, to show that the picture still moves gently until the video ends.

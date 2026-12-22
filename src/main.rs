@@ -1,6 +1,7 @@
 //! ReelScript: narrated browser videos from a few lines of text.
 //!   reelscript-mcp                      run as an MCP server over stdio
-//!   reelscript-mcp render FILE [--out P] [--voice V] render a .reel script (CI friendly; exit 1 on failure)
+//!   reelscript-mcp render FILE [--out P] [--voice V] [--timeline [JSON]] render a .reel script (CI friendly; exit 1 on failure)
+//!   reelscript-mcp stop [NAME]          stop renders in progress (all, or those whose video name contains NAME)
 //!   reelscript-mcp check FILE [--live]  dry run (--live really waits for the page, still without recording)
 //!   reelscript-mcp inspect URL          list targets on a page
 //!   reelscript-mcp voices               list narration voices
@@ -15,6 +16,7 @@ mod kokoro;
 mod media;
 mod recorder;
 mod runner;
+mod runs;
 mod script;
 mod server;
 mod service;
@@ -56,19 +58,35 @@ async fn main() -> Result<()> {
                 check_only: args[0] == "check",
                 live: args.iter().any(|a| a == "--live"),
                 voice: flag("--voice"),
+                // `--timeline` alone writes NAME.timeline.json next to the video
+                timeline: args.iter().position(|a| a == "--timeline").map(|i| match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => std::path::absolute(v).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| v.clone()),
+                    _ => String::new(),
+                }),
             };
-            // Ctrl+C: stop cleanly; dropping the render closes its browser
-            let report = tokio::select! {
-                r = runner::render(req, &|m: &str| eprintln!("· {m}")) => r?,
-                _ = tokio::signal::ctrl_c() => {
-                    eprintln!("· stopped; no video was written");
-                    std::process::exit(130);
+            runs::CLI.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Ctrl+C: stop cleanly (browser closed, unfinished files deleted); a second Ctrl+C ends at once
+            tokio::spawn(async {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("· stopping…");
+                    runs::CTRL_C.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        std::process::exit(130);
+                    }
                 }
-            };
+            });
+            let report = runner::render(req, &|m: &str| eprintln!("· {m}")).await?;
             println!("{}", report.summary());
+            if report.stopped.is_some() {
+                std::process::exit(130);
+            }
             if !report.ok() {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Some("stop") => {
+            println!("{}", runs::stop(args.get(1).map(String::as_str)).await);
             Ok(())
         }
         Some("inspect") => {
@@ -99,6 +117,6 @@ async fn main() -> Result<()> {
             println!("reelscript-mcp {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command '{other}'. Commands: (none)=MCP server, render, check, inspect, voices, voice, install-kokoro"),
+        Some(other) => bail!("unknown command '{other}'. Commands: (none)=MCP server, render, check, stop, inspect, voices, voice, install-kokoro"),
     }
 }

@@ -47,12 +47,12 @@ pub fn sweep_old_profiles() {
     }
 }
 
-fn running(pid: u32, dir: &Path) -> bool {
+/// Is this process still running?
+pub fn alive(pid: u32) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        let _ = dir;
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return false;
@@ -61,6 +61,21 @@ fn running(pid: u32, dir: &Path) -> bool {
         let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
         CloseHandle(h);
         alive
+    }
+    #[cfg(not(windows))]
+    {
+        if Path::new("/proc/self").exists() {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        }
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).output().map(|o| o.status.success()).unwrap_or(true)
+    }
+}
+
+fn running(pid: u32, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        alive(pid)
     }
     #[cfg(not(windows))]
     {

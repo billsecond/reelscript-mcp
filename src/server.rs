@@ -11,9 +11,9 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const RECORD_DOC: &str = r#"Record a narrated browser video (demo, training, or test evidence) from a short line script in ONE call. Returns only file paths and a one-line quality report; no screenshots. Narration is cached, so re-rendering an edited script is cheap. Pass `script` text, or `file` (a .reel path) to re-render without resending it.
-Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|kokoro[:af_heart]|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 (after the first step, @speed and @style change only the lines below them; `@speed default` goes back) · @model NAME (the voice's model, e.g. a service's fast one) · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on (otherwise always light) · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME · @init FILE (JavaScript run in every page before its own, e.g. to swap real names for sample ones) · @deny REGEX (privacy guard: if matching text is ever on screen the render fails and no video is kept)
+Settings (optional): @mode demo|training|test (training adds captions and slower pacing; test makes it fast with pass/fail toasts) · @url BASE · @voice auto|kokoro[:af_heart]|openai[:coral]|elevenlabs[:id|name]|piper[:name|file.onnx]|service[:name]|system[:name]|command|none · @style TONE (voice direction or mood, for openai and service) · @speed 1 (after the first step, @speed and @style change only the lines below them; `@speed default` goes back) · @model NAME (the voice's model, e.g. a service's fast one) · @viewport 1280x720 · @scale 1.5 (output = viewport×scale, so 1920x1080) · @captions on|off · @music FILE [-22dB] (auto-ducked) · @lufs -16 · @format mp4|webm|mkv · @master on (24-bit WAV) · @profile NAME (a saved login) · @dark on (otherwise always light) · @headed on · @pace 1 · @onfail stop|continue · @title TEXT · @out NAME · @init FILE (JavaScript run in every page before its own, e.g. to swap real names for sample ones) · @deny REGEX (privacy guard: if matching text is ever on screen the render fails and no video is kept) · @motion off (by default a very slow push-in and ease-back keeps a static page from looking frozen)
 Steps, one per line (# starts a comment):
- goto URL · say TEXT (speak, then continue) · say& TEXT (keep running steps while speaking; mark words with {braces} and each following action waits for its word: say& Click {Closed} to see finished tasks) · sync · play AUDIOFILE [caption]
+ goto URL · say TEXT (speak, then continue) · say& TEXT (keep running steps while speaking; mark words with {braces} and each following action waits for its word: say& Click {Closed} to see finished tasks; the next say waits for this one to finish) · sync (wait for the narration to finish, e.g. before a step that belongs to the next sentence) · play AUDIOFILE [caption]
  click T · dblclick T · hover T · type T "text" · fill T "text" · press Enter|Tab|Control+A · select T "Option" · check T · uncheck T · upload T FILE
  scroll down|up|right|left [px] · scroll top|bottom · scroll T · wait 1.5s · wait T · wait hidden T · wait url PART · wait idle
  zoom T [1.6x] (camera moves in on it, then pushes in slowly while the narrator talks) · pan T · zoom off
@@ -35,6 +35,9 @@ pub struct RecordArgs {
     /// Narrator for this video only (voice name, .onnx file or provider); see set_voice to change the default
     #[serde(default)]
     pub voice: Option<String>,
+    /// Also write NAME.timeline.json: each step's start and end, narration times and word-timed clicks, to measure sync
+    #[serde(default)]
+    pub timeline: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -112,7 +115,7 @@ impl Reel {
     async fn record_video(&self, Parameters(a): Parameters<RecordArgs>) -> Result<String, String> {
         let (script, base, name) = load(a.script, a.file)?;
         let _g = self.busy.lock().await;
-        let req = Request { script, base_dir: base, out: a.out, default_name: name, check_only: false, live: false, voice: a.voice };
+        let req = Request { script, base_dir: base, out: a.out, default_name: name, check_only: false, live: false, voice: a.voice, timeline: a.timeline.then(String::new) };
         match runner::render(req, &log).await {
             Ok(r) if r.ok() => Ok(r.summary()),
             Ok(r) => Err(r.summary()),
@@ -127,7 +130,7 @@ impl Reel {
     async fn check_script(&self, Parameters(a): Parameters<CheckArgs>) -> Result<String, String> {
         let (script, base, name) = load(a.script, a.file)?;
         let _g = self.busy.lock().await;
-        let req = Request { script, base_dir: base, out: None, default_name: name, check_only: true, live: a.live, voice: None };
+        let req = Request { script, base_dir: base, out: None, default_name: name, check_only: true, live: a.live, voice: None, timeline: None };
         match runner::render(req, &log).await {
             Ok(r) if r.ok() => Ok(r.summary()),
             Ok(r) => Err(r.summary()),

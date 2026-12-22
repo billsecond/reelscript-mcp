@@ -4,6 +4,7 @@ use crate::audio::{self, Bus};
 use crate::browser::{LaunchOpts, Tab};
 use crate::media::{self, Cue, MixPlan};
 use crate::recorder::Recorder;
+use crate::runs;
 use crate::script::{self, Cmd, Expect, Settings, Step, Target};
 use crate::tts::{self, Clip};
 use anyhow::{Context, Result, anyhow, bail};
@@ -26,6 +27,8 @@ pub struct Request {
     pub live: bool,
     /// Narrate this one recording with another voice (wins over the script's `@voice`)
     pub voice: Option<String>,
+    /// Write a timeline of every step (planned and actual times) as JSON: `Some("")` = next to the video
+    pub timeline: Option<String>,
 }
 
 pub struct Failure {
@@ -56,6 +59,12 @@ pub struct Report {
     pub failures: Vec<Failure>,
     pub check_only: bool,
     pub elapsed: f64,
+    /// stretches of 2 s or more where the picture did not change
+    pub still: Vec<(f64, f64)>,
+    pub motion: bool,
+    pub timeline: Option<PathBuf>,
+    /// how the render was stopped before it finished (no video was written)
+    pub stopped: Option<String>,
 }
 
 impl Report {
@@ -64,6 +73,9 @@ impl Report {
     }
     pub fn summary(&self) -> String {
         let mut s = String::new();
+        if let Some(why) = &self.stopped {
+            return format!("■ stopped by {why} after {}/{} steps; no video was written", self.steps_ok, self.steps_total);
+        }
         if self.check_only {
             s += &format!(
                 "{} check: {}/{} steps ran ok{} ({:.1}s)\n",
@@ -112,6 +124,20 @@ impl Report {
             }
             extra.push(format!("rendered in {:.0}s", self.elapsed));
             s += &format!("  {}\n", extra.join(" · "));
+            if !self.still.is_empty() {
+                let total: f64 = self.still.iter().map(|(a, b)| b - a).sum();
+                let list: Vec<String> = self.still.iter().take(6).map(|(a, b)| format!("{}–{}", clock(*a), clock(*b))).collect();
+                s += &format!(
+                    "  ⚠ the picture stands still for 2 s or more {} time(s), {total:.1}s in all: {}{}{}\n",
+                    self.still.len(),
+                    list.join(", "),
+                    if self.still.len() > 6 { ", …" } else { "" },
+                    if self.motion { "" } else { " (`@motion on` keeps a static page moving)" }
+                );
+            }
+            if let Some(t) = &self.timeline {
+                s += &format!("  timeline {}\n", t.display());
+            }
         }
         for p in &self.shots {
             s += &format!("  shot {}\n", p.display());
@@ -121,6 +147,14 @@ impl Report {
         }
         s.trim_end().to_string()
     }
+}
+
+fn clock(t: f64) -> String {
+    format!("{}:{:04.1}", (t / 60.0).floor(), t - (t / 60.0).floor() * 60.0)
+}
+
+fn r3(t: f64) -> f64 {
+    (t * 1000.0).round() / 1000.0
 }
 
 pub fn output_dir() -> PathBuf {
@@ -176,6 +210,12 @@ struct Run<'a> {
     shots: Vec<PathBuf>,
     expects: (usize, usize),
     seed: u64,
+    /// one entry per step: when it started and ended, and for narration and word-timed actions when they happened
+    timeline: Vec<Value>,
+    /// when the current step's click (or other press) landed
+    hit: Option<f64>,
+    /// when the current step's narration plays: (start, seconds)
+    voice_at: Option<(f64, f64)>,
 }
 
 struct Found {
@@ -276,6 +316,7 @@ impl<'a> Run<'a> {
         // rest on the target first so viewers see where the click lands, then press visibly
         self.dwell(240.0).await;
         self.sfx("click");
+        self.hit = Some(self.now());
         if !self.check {
             self.tab.rs(&format!("ripple({x},{y})")).await.ok();
             self.dwell(110.0).await;
@@ -330,6 +371,7 @@ impl<'a> Run<'a> {
             });
         }
         self.cues.extend(cues);
+        self.voice_at = Some((at, dur));
         self.narration_end = at + dur + self.s.gap_ms as f64 / 1000.0;
         if wait {
             self.wait_narration().await;
@@ -355,11 +397,12 @@ impl<'a> Run<'a> {
     }
 
     /// An action that a `{word}` in the sentence being spoken is timing: start it so it lands on the word.
-    async fn wait_for_word(&mut self, step: &Cmd) {
+    async fn wait_for_word(&mut self, step: &Cmd) -> Option<f64> {
         if passive(step) || matches!(step, Cmd::Js(_) | Cmd::Shot(_) | Cmd::Expect(_)) {
-            return;
+            return None;
         }
-        if let Some(at) = self.word_cues.pop_front() {
+        let at = self.word_cues.pop_front()?;
+        {
             // the cursor's trip (about half a second) and its pause on the target come before the click
             let pointer = matches!(step, Cmd::Click(_) | Cmd::DblClick(_) | Cmd::Hover(_) | Cmd::Check(..) | Cmd::Select(..) | Cmd::Type(..) | Cmd::Fill(..));
             let lead = if pointer { 0.55 + 0.24 * self.s.pace } else { 0.1 };
@@ -368,6 +411,7 @@ impl<'a> Run<'a> {
                 tokio::time::sleep(Duration::from_secs_f64(rem)).await;
             }
         }
+        Some(at)
     }
 
     async fn expect(&mut self, e: &Expect) -> Result<()> {
@@ -452,10 +496,39 @@ impl<'a> Run<'a> {
     }
 
     async fn exec(&mut self, step: &Step) -> Result<()> {
-        self.wait_for_word(&step.cmd).await;
+        let reached = self.now();
+        let cue = self.wait_for_word(&step.cmd).await;
+        let start = self.now();
+        self.hit = None;
+        self.voice_at = None;
+        let r = self.exec_step(step).await;
+        if !self.check {
+            let mut e = json!({ "line": step.line, "step": step.raw, "start": r3(start), "end": r3(self.now()) });
+            if let Some(c) = cue {
+                e["reached"] = json!(r3(reached));
+                e["word"] = json!(r3(c));
+            }
+            if let Some(h) = self.hit {
+                e["hit"] = json!(r3(h));
+                if let Some(c) = cue {
+                    e["late"] = json!(r3(h - c));
+                }
+            }
+            if let Some((a, d)) = self.voice_at {
+                e["voice"] = json!([r3(a), r3(a + d)]);
+            }
+            if let Err(err) = &r {
+                e["error"] = json!(format!("{err:#}"));
+            }
+            self.timeline.push(e);
+        }
+        r
+    }
+
+    async fn exec_step(&mut self, step: &Step) -> Result<()> {
         self.hide_title_if_needed(&step.cmd).await?;
         if !self.check {
-            self.tab.rs(&format!("sync({},{},{})", self.cursor.0, self.cursor.1, self.s.cursor)).await.ok();
+            self.tab.rs(&format!("sync({},{},{},{})", self.cursor.0, self.cursor.1, self.s.cursor, self.s.motion)).await.ok();
         }
         self.guard().await?;
         self.run_step(step).await?;
@@ -543,6 +616,7 @@ impl<'a> Run<'a> {
                 let native = self.tab.rs(&format!("selectLast({})", serde_json::to_string(v)?)).await?;
                 if native.as_bool() == Some(true) {
                     self.sfx("click");
+                    self.hit = Some(self.now());
                     if !self.check {
                         self.tab.rs(&format!("ripple({x},{y})")).await.ok();
                     }
@@ -733,8 +807,65 @@ fn sanitize(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// Render (or with `check_only`, dry-run) a script.
+/// Render (or with `check_only`, dry-run) a script. `reelscript-mcp stop` (or Ctrl+C on the command
+/// line) ends it early: the browser closes, unfinished files are deleted and no video is written.
 pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Result<Report> {
+    let started = Instant::now();
+    let reg = runs::Registration::new(req.default_name.as_deref().unwrap_or("script"));
+    let total = script::parse(&req.script).map(|p| p.steps.len()).unwrap_or(0);
+    let check_only = req.check_only;
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let r = tokio::select! {
+        r = render_inner(req, progress, &reg, &done) => r,
+        why = reg.stopped() => Ok(Report {
+            stopped: Some(why.to_string()),
+            steps_total: total,
+            steps_ok: done.load(Ordering::SeqCst),
+            check_only,
+            elapsed: started.elapsed().as_secs_f64(),
+            ..Default::default()
+        }),
+    };
+    // the render (and its browser and ffmpeg) is dropped by now; remove what it left half-written
+    reg.clean().await;
+    r
+}
+
+/// The address the script opens first, when it is a web address worth checking before starting.
+fn start_url(steps: &[Step], s: &Settings) -> Option<(usize, String)> {
+    let web = |u: &str| u.starts_with("http://") || u.starts_with("https://");
+    match steps.first().map(|st| &st.cmd) {
+        Some(Cmd::Goto(u)) if web(u) => Some((0, u.clone())),
+        Some(Cmd::Goto(u)) if !u.contains("://") && !u.starts_with("about:") && !u.starts_with("data:") => {
+            s.url.as_ref().filter(|b| web(b)).map(|b| (0, format!("{}/{}", b.trim_end_matches('/'), u.trim_start_matches('/'))))
+        }
+        Some(Cmd::Goto(_)) => None,
+        _ => s.url.clone().filter(|u| web(u)).map(|u| (0, u)),
+    }
+}
+
+/// A quick look at the start page, so a server that is down is reported before the browser starts.
+async fn reachable(url: &str) -> std::result::Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .danger_accept_invalid_certs(true) // local development servers often use their own certificates
+        .build()
+        .map_err(|e| e.to_string())?;
+    match client.get(url).send().await {
+        Ok(r) if r.status().is_server_error() => Err(format!("it answered HTTP {}", r.status())),
+        Ok(_) => Ok(()),
+        Err(e) if e.is_timeout() => Err("it did not answer within 8 s".into()),
+        Err(e) => {
+            let mut root: &dyn std::error::Error = &e;
+            while let Some(next) = root.source() {
+                root = next;
+            }
+            Err(root.to_string())
+        }
+    }
+}
+
+async fn render_inner(req: Request, progress: &(dyn Fn(&str) + Send + Sync), reg: &runs::Registration, done: &std::sync::atomic::AtomicUsize) -> Result<Report> {
     let started = Instant::now();
     let parsed = script::parse(&req.script)?;
     let mut s = parsed.settings.clone();
@@ -744,6 +875,16 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         s.typing_ms = 0;
         if !req.live {
             s.timeout_ms = s.timeout_ms.min(4000);
+        }
+    }
+
+    // ---- is the start page there at all? ----
+    if let Some((i, url)) = start_url(&steps, &s) {
+        progress(&format!("checking {url}"));
+        if let Err(why) = reachable(&url).await {
+            let st = &steps[i.min(steps.len().saturating_sub(1))];
+            let failures = vec![Failure { line: st.line, raw: st.raw.clone(), msg: format!("start page not reachable: {url} ({why})") }];
+            return Ok(Report { failures, steps_total: steps.len(), check_only: req.check_only, elapsed: started.elapsed().as_secs_f64(), ..Default::default() });
         }
     }
 
@@ -768,6 +909,8 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     };
     std::fs::create_dir_all(&out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let work = out_dir.join(format!(".{name}.work"));
+    reg.set_out(&out_dir.join(format!("{name}.{}", s.format)));
+    reg.leave(&work);
 
     // ---- narration (synthesized up front, in parallel, cached) ----
     if let Some(v) = &req.voice {
@@ -850,6 +993,9 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         init,
     })
     .await?;
+    if let Some(p) = tab.temp_profile() {
+        reg.leave(p);
+    }
 
     let out_w = ((s.vw as f64 * s.scale).round() as u32) & !1;
     let out_h = ((s.vh as f64 * s.scale).round() as u32) & !1;
@@ -877,6 +1023,9 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         shots: vec![],
         expects: (0, 0),
         seed: 0,
+        timeline: vec![],
+        hit: None,
+        voice_at: None,
     };
 
     let mut failures: Vec<Failure> = vec![];
@@ -919,10 +1068,16 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     let rec = if req.check_only {
         None
     } else {
-        run.tab.rs(&format!("sync({},{},{})", run.cursor.0, run.cursor.1, s.cursor)).await.ok();
+        run.tab.rs(&format!("sync({},{},{},{})", run.cursor.0, run.cursor.1, s.cursor, s.motion)).await.ok();
         progress("recording");
         let r = Recorder::start(&tab.page, out_w, out_h, s.fps, &work.join("video.mkv")).await?;
         run.t0 = r.t0;
+        // the opening steps ran before the recording started
+        for e in &mut run.timeline {
+            e["start"] = json!(0.0);
+            e["end"] = json!(0.0);
+            e["before_recording"] = json!(true);
+        }
         tokio::time::sleep(Duration::from_millis(s.lead_ms)).await;
         Some(r)
     };
@@ -930,7 +1085,10 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     for (i, st) in steps.iter().enumerate().skip(first) {
         progress(&format!("step {}/{}: {}", i + 1, steps.len(), st.raw.chars().take(60).collect::<String>()));
         match run.exec(st).await {
-            Ok(()) => ok_steps += 1,
+            Ok(()) => {
+                ok_steps += 1;
+                done.store(ok_steps, Ordering::SeqCst);
+            }
             Err(e) => {
                 failures.push(Failure { line: st.line, raw: st.raw.clone(), msg: format!("{e:#}") });
                 if run.s.stop_on_fail || run.denied.is_some() {
@@ -992,7 +1150,8 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         }
     }
     tokio::time::sleep(Duration::from_millis(s.tail_ms)).await;
-    let duration = rec.stop().await?;
+    let (duration, capture) = rec.stop().await?;
+    let timeline = std::mem::take(&mut run.timeline);
     let sounds = std::mem::take(&mut run.sounds);
     let cues = std::mem::take(&mut run.cues);
     let chapters = std::mem::take(&mut run.chapters);
@@ -1027,7 +1186,10 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     let normalize = has_voice || plan.music.is_some();
 
     let base_out = out_dir.join(&name);
-    let video_out = base_out.with_extension(&s.format);
+    let video_out = out_dir.join(format!("{name}.{}", s.format));
+    // written under another name and renamed when complete, so the video's name only ever means a finished video
+    let part = out_dir.join(format!("{name}.{}.part", s.format));
+    reg.leave(&part);
     if !cues.is_empty() {
         let srt = base_out.with_extension("srt");
         let vtt = base_out.with_extension("vtt");
@@ -1049,7 +1211,7 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
     let measured = if has_audio && normalize { Some(media::measure(&plan).await?) } else { None };
     let loud = media::finalize(media::FinalSpec {
         video: &work.join("video.mkv"),
-        out: &video_out,
+        out: &part,
         format: &s.format,
         crf: s.crf,
         audio: if has_audio { Some(&plan) } else { None },
@@ -1063,7 +1225,44 @@ pub async fn render(req: Request, progress: &(dyn Fn(&str) + Send + Sync)) -> Re
         report.lufs = Some(l.output_i);
         report.tp = Some(l.output_tp);
     }
+    std::fs::rename(&part, &video_out).or_else(|_| {
+        let _ = std::fs::remove_file(&video_out);
+        std::fs::rename(&part, &video_out)
+    })
+    .with_context(|| format!("moving the finished video to {}", video_out.display()))?;
+    reg.keep(&part);
     let _ = std::fs::remove_dir_all(&work);
+
+    // ---- stretches where the picture stands still ----
+    progress("checking for still picture");
+    report.still = media::still_stretches(&video_out, 2.0, duration).await.unwrap_or_default();
+    report.motion = s.motion;
+
+    if let Some(t) = &req.timeline {
+        let path = if t.is_empty() { out_dir.join(format!("{name}.timeline.json")) } else { resolve_path(&req.base_dir, t) };
+        let lates: Vec<f64> = timeline.iter().filter_map(|e| e["late"].as_f64()).collect();
+        let doc = json!({
+            "video": video_out.display().to_string(),
+            "duration": r3(duration),
+            "steps": timeline,
+            "captions": cues.iter().map(|c| json!({ "start": r3(c.start), "end": r3(c.end), "text": c.text })).collect::<Vec<_>>(),
+            "chapters": chapters.iter().map(|(t, n)| json!({ "start": r3(*t), "name": n })).collect::<Vec<_>>(),
+            "still": report.still.iter().map(|(a, b)| json!([r3(*a), r3(*b)])).collect::<Vec<_>>(),
+            "word_timing": {
+                "actions": lates.len(),
+                "latest": lates.iter().cloned().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))),
+                "earliest": lates.iter().cloned().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x)))),
+            },
+            "capture": {
+                "frames_from_browser": capture.frames,
+                "max_lag_ms": capture.max_lag_ms.round(),
+                "mean_lag_ms": capture.mean_lag_ms.round(),
+                "stalled_frames": capture.stalled_frames,
+            },
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&doc)?).with_context(|| format!("writing {}", path.display()))?;
+        report.timeline = Some(path);
+    }
 
     report.has_audio = has_audio;
     report.video = Some(video_out);

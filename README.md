@@ -97,7 +97,7 @@ claude mcp add --scope user reelscript -- reelscript-mcp
 
 | Tool | What it does |
 |---|---|
-| `record_video {script \| file, out?, voice?}` | Records, narrates, mixes and encodes the video. Returns paths, duration, loudness and pass/fail. |
+| `record_video {script \| file, out?, voice?, timeline?}` | Records, narrates, mixes and encodes the video. Returns paths, duration, loudness and pass/fail. `timeline: true` also writes a JSON timeline of every step. |
 | `check_script {script \| file, live?}` | Dry run with no recording or TTS. Catches bad targets and failed `expect`s in seconds. `live: true` really waits (`wait 2s`, slow loads, full timeouts), for pages that load in stages. |
 | `inspect_page {url, max?, profile?}` | Lists interactive elements as ready-to-use targets. |
 | `list_voices` | Shows the available narration providers and voices. |
@@ -169,6 +169,7 @@ A script that names its own `@voice openai:…` keeps it. `@voice auto` follows 
 | `@profile NAME` | | Reuses a signed-in browser profile (see `save_login`). |
 | `@init FILE` | | JavaScript run in every page before the page's own scripts, e.g. to swap real names and photos for sample ones before anything is drawn. Repeatable; `REELSCRIPT_INIT_SCRIPT` adds one for every script. |
 | `@deny REGEX` | | Privacy guard. If text matching it (case ignored) is ever on screen, the render stops and **no video is kept**. Repeatable. |
+| `@motion off` | on | By default, whenever nothing else moves, the picture keeps a very slow push-in and ease-back (up to 3%, centred on the cursor), so a static page never looks frozen while the narrator talks. It pauses while the cursor travels and clicks. `off` keeps the camera still unless `zoom` or `pan` move it. |
 | `@dark on` | off | Pages see a dark colour-scheme preference. Otherwise they always see light, whatever the computer is set to, so a script looks the same everywhere. |
 | `@headed on`, `@pace 1`, `@typing 55`, `@fps 30`, `@crf 16` | | Look and timing. |
 | `@onfail stop` | `stop` | `continue` keeps going after a failed step. |
@@ -194,7 +195,26 @@ shot NAME                    js CODE
 
 **Timing actions to words.** In `say&`, mark words with braces: `say& Click {Closed} to see finished tasks`. The next action after the line waits so that it lands as the narrator says *Closed*; a second `{word}` times the action after that. The time comes from the word's place in the sentence, which is close enough for most voices.
 
-**The camera.** Pages that change only when clicked look like a slideshow. `zoom T` moves in on an element (it is kept whole in the picture), then pushes in very slowly while the narrator talks; `pan T` moves to another element at the same zoom; `zoom off` goes back. Dialogs and popovers zoom along with the page.
+**How `say&` and actions overlap.** `say&` starts its sentence and moves straight on, so the steps written after it run while it is being spoken. The next `say` or `say&` waits until that sentence has finished. So a step written just before the next sentence still runs during the previous one; put `sync` in front of it to make it wait for the sentence to end:
+
+```text
+say& Open the report.      |== sentence 1 ==============|
+click "Report"             |click|
+zoom off                         |zoom off|   ← runs during sentence 1
+say& Now the totals.                                     |== sentence 2 ==|
+
+say& Open the report.      |== sentence 1 ==============|
+click "Report"             |click|
+sync                             (waits)                 |
+zoom off                                                 |zoom off|
+say& Now the totals.                                              |== sentence 2 ==|
+```
+
+`render --timeline` shows exactly when each step and sentence ran (see below).
+
+**The camera.** Pages that change only when clicked look like a slideshow. `zoom T` moves in on an element (it is kept whole in the picture), then pushes in very slowly while the narrator talks; `pan T` moves to another element at the same zoom; `zoom off` goes back. Dialogs and popovers zoom along with the page, and spotlights, highlights and notes stay on their element as it moves. Between camera moves, `@motion` keeps the picture gently moving (on by default).
+
+After encoding, every render checks for stretches of 2 seconds or more where the picture does not change at all, and lists them in its summary (the same measure as `ffmpeg -vf freezedetect=n=0.0005:d=2`).
 
 `title 3s Heading | Subtitle` hides the card after 3 seconds; without a time it stays until the first action, so a spoken intro plays over the card.
 
@@ -212,13 +232,21 @@ Captions, the cursor and the click rings sit above everything the page draws, it
 reelscript-mcp render examples/taskly-training.reel --out out/training.mp4
 reelscript-mcp check  examples/taskly-test.reel
 reelscript-mcp check  examples/tests/5-stage-camera-and-popover.reel --live
+reelscript-mcp render examples/tests/7-static-page-motion.reel --timeline
+reelscript-mcp stop
 reelscript-mcp inspect https://example.com
 reelscript-mcp voices
 ```
 
-`render` and `check` exit with code 1 if any step or `expect` fails, so a test-mode script doubles as a CI check that leaves a video behind.
+`render` and `check` exit with code 1 if any step or `expect` fails, so a test-mode script doubles as a CI check that leaves a video behind. Both first make a quick request to the script's start page and report `start page not reachable: URL` straight away if the server is down.
 
-Stopping a render (Ctrl+C, closing the terminal, or ending the process) also closes its browser and anything else it started; temporary browser profiles left behind are deleted on the next run. Don't end `reelscript-mcp.exe` by name while Claude is open: that is also Claude's own ReelScript server. If you do, reconnect it with `/mcp`.
+**Quick dry run.** `check --live` runs the whole script against the real page, waiting for elements and page loads as a render would, but without recording, narration, pauses or typing delays. Use it to debug a script in a minute or two instead of rendering it.
+
+**The video file appears only when it is finished.** While encoding, the video is written as `NAME.mp4.part` and renamed at the end, so if `NAME.mp4` exists, it is complete.
+
+**Timeline.** `render --timeline` (or `timeline: true` in `record_video`) also writes `NAME.timeline.json`. For every step it lists when it started and ended (seconds into the video), when its narration played, and for actions timed to a `{word}`, when the word is spoken, when the click landed and how late it was. It also has the captions, the chapters, the still stretches, and how well the browser kept up while recording (`max_lag_ms`, `stalled_frames`). Use it to measure sync instead of judging it by eye. `--timeline FILE` writes it somewhere else.
+
+**Stopping a render.** `reelscript-mcp stop` stops every render in progress, and `reelscript-mcp stop NAME` only those whose video name contains NAME. Ctrl+C in the terminal does the same for that render. Either way the browser closes, the unfinished files are deleted and no video is written; the MCP server Claude is using keeps running. A render that does not stop within 20 seconds is ended if it was started from the command line. Ending the process some other way also closes its browser, and temporary browser profiles left behind are deleted on the next run. Don't end `reelscript-mcp.exe` by name while Claude is open: that is also Claude's own ReelScript server. If you do, reconnect it with `/mcp`.
 
 ## Examples
 
@@ -230,7 +258,7 @@ reelscript-mcp render examples/taskly-training.reel --out training.mp4
 reelscript-mcp render examples/how-to-use-reelscript.reel --out tutorial.mp4
 ```
 
-`examples/tests/3-empty-email-FAILS.reel` fails on purpose, to show what a caught bug looks like. `5-stage-camera-and-popover.reel` shows the camera, word timing, a popover and `@init`; `6-privacy-guard-FAILS.reel` shows `@deny` stopping a render.
+`examples/tests/3-empty-email-FAILS.reel` fails on purpose, to show what a caught bug looks like. `5-stage-camera-and-popover.reel` shows the camera, word timing, a popover and `@init`; `6-privacy-guard-FAILS.reel` shows `@deny` stopping a render; `7-static-page-motion.reel` shows idle motion on a page that never changes by itself.
 
 ## Environment
 
